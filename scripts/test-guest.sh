@@ -9,7 +9,7 @@
 # device and no adb.
 #   scripts/test-guest.sh [test...]
 cd "$(dirname "$0")/.."
-TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock semshare surfaceport network}"
+TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock semshare surfaceport network vmreadover}"
 failed=0
 for t in $TESTS; do
   if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then

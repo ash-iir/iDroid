@@ -641,6 +641,28 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_mach_vm_read_overwrite: {
+      // (address, size, data) -> outsize: copy the target task's [address, +size) into the
+      // caller's buffer at data. Programs use it as a read that cannot fault (probing a
+      // pointer, walking another task's or their own memory); it was answered MIG_BAD_ID,
+      // which callers take as "unreadable" and retry or give up on.
+      uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), data = arg<uint64_t>(rq, 16);
+      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      if (hp < 0 || !vm::range_in_guest(data, size)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      uint64_t done = 0;
+      if (size) {
+        memobj::prepare_write(data, size);  // a CoW snapshot under the buffer becomes writable
+        struct iovec l{reinterpret_cast<void*>(data), size}, rm{reinterpret_cast<void*>(addr), size};
+        ssize_t got = process_vm_readv(hp, &l, 1, &rm, 1, 0);
+        if (got != static_cast<ssize_t>(size)) {
+          n = r.simple(1);  // KERN_INVALID_ADDRESS (XNU: the whole range or nothing)
+          return 0;
+        }
+        done = size;
+      }
+      n = r.simple(KERN_SUCCESS, &done, 8);
+      return 0;
+    }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports)
       uint64_t ctx = 0;
