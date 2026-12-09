@@ -39,38 +39,109 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
           xcrun --sdk iphoneos --show-sdk-version
 
-      - uses: actions/setup-go@v7
+      # Cache prebuilt GPU Rust dist (+ the two header dirs build-gpu.sh host includes),
+      # Metal bundle, and fwprep binary by their exact inputs so unchanged components skip
+      # compilation, toolchain downloads, and upstream source cloning.
+      - name: Cache GPU library dist
+        id: gpu-dist
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/gpu/dist
+            work/src/reims-vgpu/crates/reims-vgpu-graphics/include
+            work/src/reims-vgpu/guest/kext/src
+          key: gpu-dist-ndk29-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - name: Cache GPU Metal bundle
+        id: gpu-bundle
+        uses: actions/cache@v6
+        with:
+          path: build/gpu/bundle/reims-graphics.bundle
+          key: gpu-bundle-xcode27.2-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/reims-vgpu.patch', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - name: Cache fwprep
+        id: fwprep
+        uses: actions/cache@v6
+        with:
+          path: build/android/fwprep
+          key: fwprep-ndk29-${{ hashFiles('tools/fwprep/**', 'scripts/build-fwprep.sh') }}
+
+      - name: Setup Go
+        if: steps.fwprep.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v7
         with:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      # reims-vgpu's build (Rust) is most of the time: its dependencies and its target directory
-      # are kept between runs, per pinned sources and patches.
-      - uses: actions/cache@v6
+      - name: GPU sources
+        if: steps.gpu-dist.outputs.cache-hit != 'true' || steps.gpu-bundle.outputs.cache-hit != 'true'
+        run: |
+          # If gpu-dist restored only header subdirs without .git, remove the partial dir
+          # so scripts/gpu-sources.sh can clone and checkout cleanly.
+          if [ ! -d work/src/reims-vgpu/.git ]; then rm -rf work/src/reims-vgpu; fi
+          if [ ! -d work/src/metal2vulkan/.git ]; then rm -rf work/src/metal2vulkan; fi
+          scripts/gpu-sources.sh
+
+      # Only restore Cargo/rustup caches and install the Rust toolchain when gpu-dist missed.
+      - name: Cache Cargo and rustup
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
+            ~/.rustup/toolchains
             work/src/reims-vgpu/target
-          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
-          restore-keys: gpu-
+          key: gpu-cargo-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: |
+            gpu-cargo-
+            gpu-
 
-      - name: GPU sources
+      - name: Rust toolchain for GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         run: |
-          scripts/gpu-sources.sh
           cd work/src/reims-vgpu
           rustup toolchain install   # the one its rust-toolchain.toml names
           rustup target add aarch64-linux-android
 
-      - name: ikernel
-        run: scripts/build.sh
-      - name: Speaker driver, IPA installer and DNS bridge (iOS)
+      - name: Build ikernel, iOS guest daemons, fwprep, and cached GPU host (parallel)
+        env:
+          GPU_DIST_HIT: ${{ steps.gpu-dist.outputs.cache-hit }}
+          FWPREP_HIT: ${{ steps.fwprep.outputs.cache-hit }}
         run: |
-          scripts/build-audio.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-      - name: GPU library, Metal bundle, host
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+          pids=()
+          scripts/build.sh &
+          pids+=($!)
+          (scripts/build-audio.sh && scripts/build-installer.sh && scripts/build-dns.sh) &
+          pids+=($!)
+          if [ "$FWPREP_HIT" != "true" ]; then
+            scripts/build-fwprep.sh android &
+            pids+=($!)
+          fi
+          if [ "$GPU_DIST_HIT" = "true" ]; then
+            scripts/build-gpu.sh host &
+            pids+=($!)
+          fi
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          exit "$rc"
+
+      - name: Build GPU library, Metal bundle, and host (cache misses)
+        if: steps.gpu-dist.outputs.cache-hit != 'true' || steps.gpu-bundle.outputs.cache-hit != 'true'
+        env:
+          GPU_DIST_HIT: ${{ steps.gpu-dist.outputs.cache-hit }}
+          GPU_BUNDLE_HIT: ${{ steps.gpu-bundle.outputs.cache-hit }}
+          # build-apk.sh strips libreims_vgpu.so and reims-vgpu-compile with llvm-strip;
+          # skipping release debuginfo halves Rust link/compile time and cache size.
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+        run: |
+          parts=()
+          if [ "$GPU_DIST_HIT" != "true" ]; then parts+=(lib); fi
+          if [ "$GPU_BUNDLE_HIT" != "true" ]; then parts+=(bundle); fi
+          if [ "$GPU_DIST_HIT" != "true" ]; then parts+=(host); fi
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh "${parts[@]}"
 
       - name: Signing key
         env:
@@ -86,6 +157,8 @@ jobs:
           fi
 
       - name: APK
+        env:
+          IDROID_USE_PREBUILT_FWPREP: "1"
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.

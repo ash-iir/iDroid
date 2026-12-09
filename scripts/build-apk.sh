@@ -44,7 +44,10 @@ else
 fi
 # The firmware's preparation on the device (tools/fwprep, Go with cgo for LZFSE): what the
 # app's first-run guide runs after the download (app/src/.../FirmwareInstall.java).
-if command -v go >/dev/null; then
+if [ "${IDROID_USE_PREBUILT_FWPREP:-}" = 1 ] && [ -f build/android/fwprep ]; then
+  cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libfwprep.so)
+elif command -v go >/dev/null; then
   scripts/build-fwprep.sh android
   cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
   (cd "$O" && zip -q base.apk lib/arm64-v8a/libfwprep.so)
