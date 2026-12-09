@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
-#include <map>
+#include <unordered_map>
 #include <mutex>
 #include <new>
 
@@ -175,7 +175,7 @@ uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
 std::vector<int> g_idle, g_busy;  // its connections
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
-std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
+std::unordered_map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 int dial() {
@@ -207,25 +207,33 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-  std::vector<uint8_t> packet(sizeof rp + gpulink::kStructMax);
-  iovec in = {packet.data(), packet.size()};
+
+  thread_local std::vector<uint8_t> scratch;
+  if (scratch.size() < gpulink::kStructMax) scratch.resize(gpulink::kStructMax);
+  iovec in[2] = {{&rp, sizeof rp}, {scratch.data(), gpulink::kStructMax}};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
-  reply.msg_iov = &in;
-  reply.msg_iovlen = 1;
+  reply.msg_iov = in;
+  reply.msg_iovlen = 2;
   reply.msg_control = control;
   reply.msg_controllen = sizeof control;
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR);
+
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp);
+    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS)
+      memcpy(&got, CMSG_DATA(cm), sizeof got);
+
+  bool ok = !(reply.msg_flags & MSG_TRUNC) && n >= static_cast<ssize_t>(sizeof rp) &&
+            sizeof rp + rp.struct_out_size == static_cast<size_t>(n) &&
+            rp.scalars_out <= gpulink::kScalars;
   if (ok) {
-    memcpy(&rp, packet.data(), sizeof rp);
-    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
+    if (rp.struct_out_size)
+      bytes.assign(scratch.begin(), scratch.begin() + rp.struct_out_size);
+    else
+      bytes.clear();
   }
-  if (ok) bytes.assign(packet.begin() + sizeof rp, packet.begin() + n);
   if (ok && passed) *passed = got;
   else if (got >= 0) ::close(got);
   return ok;
@@ -233,7 +241,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 
 // A connection of this process's client for one call, the client opened at the first.
 int take_connection(uint32_t* generation) {
-  std::lock_guard<std::mutex> hold(g_lock);
+  std::unique_lock<std::mutex> hold(g_lock);
   *generation = g_generation;
   if (!g_idle.empty()) {
     int fd = g_idle.back();
@@ -241,6 +249,12 @@ int take_connection(uint32_t* generation) {
     g_busy.push_back(fd);
     return fd;
   }
+  uint64_t client = g_client;
+  uint64_t key = g_key;
+  uint32_t gen = g_generation;
+  // Hold g_lock only across the first kOpen; subsequent kAttach handshakes run unlocked.
+  if (client) hold.unlock();
+
   int fd = dial();
   if (fd < 0) {
     logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
@@ -248,37 +262,51 @@ int take_connection(uint32_t* generation) {
   }
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
-  rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
-  rq.client = g_client;
-  rq.key = g_key;
+  rq.op = client ? gpulink::kAttach : gpulink::kOpen;
+  rq.client = client;
+  rq.key = key;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
+  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!client && region < 0)) {
     if (region >= 0) ::close(region);
     ::close(fd);
     return -1;
   }
-  if (!g_client) {
+  if (client && region >= 0) ::close(region);
+
+  if (client) {
+    hold.lock();
+    if (g_generation != gen) {
+      hold.unlock();
+      ::close(fd);
+      return -1;
+    }
+  } else {
     g_client = rp.client;
     ILOG(kLoad, "GPU connected host %d %s", getpid(), g_exe_path);
     g_key = rp.key;
     g_region_fd = region;
-  } else if (region >= 0) {
-    ::close(region);
   }
   g_busy.push_back(fd);
   return fd;
 }
 
 void give_connection(int fd, uint32_t generation, bool good) {
-  std::lock_guard<std::mutex> hold(g_lock);
-  auto it = std::find(g_busy.begin(), g_busy.end(), fd);
-  if (it != g_busy.end()) g_busy.erase(it);
-  // One of a client that has ended since, or that failed, is not used again. A failed one
-  // ends the client at the host, as any of its connections' ends does.
-  if (good && generation == g_generation) g_idle.push_back(fd);
-  else ::close(fd);
+  bool close_fd = false;
+  {
+    std::lock_guard<std::mutex> hold(g_lock);
+    auto it = std::find(g_busy.begin(), g_busy.end(), fd);
+    if (it != g_busy.end()) {
+      *it = g_busy.back();
+      g_busy.pop_back();
+    }
+    // One of a client that has ended since, or that failed, is not used again. A failed one
+    // ends the client at the host, as any of its connections' ends does.
+    if (good && generation == g_generation) g_idle.push_back(fd);
+    else close_fd = true;
+  }
+  if (close_fd) ::close(fd);
 }
 
 // The client's end here (g_lock held): its connections closed, which is its close at the
@@ -318,20 +346,62 @@ int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, u
   return rp.result;
 }
 
-// Tells the host of the ports that went since the last call.
+int take_plain_connection() {
+  const int pid = getpid();
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (g_plain_pid != pid) {
+      for (int fd : g_plain) ::close(fd);
+      g_plain.clear();
+      g_plain_pid = pid;
+    }
+    if (!g_plain.empty()) {
+      int fd = g_plain.back();
+      g_plain.pop_back();
+      return fd;
+    }
+  }
+  return dial();
+}
+
+void give_plain_connection(int fd, bool good) {
+  if (!good) {
+    ::close(fd);
+    return;
+  }
+  const int pid = getpid();
+  std::lock_guard<std::mutex> hold(g_plain_lock);
+  if (g_plain_pid != pid) {
+    for (int old : g_plain) ::close(old);
+    g_plain.clear();
+    g_plain_pid = pid;
+  }
+  g_plain.push_back(fd);
+}
+
 void tell_gone_ports() {
   if (!g_gone || !g_gone->count) return;
-  std::vector<uint64_t> names;
+  uint64_t names[512];
+  uint32_t count = 0;
   {
     shm::Hold hold(g_gone->lock);
-    names.assign(g_gone->names, g_gone->names + g_gone->count);
-    g_gone->count = 0;
+    count = std::min<uint32_t>(g_gone->count, 512);
+    if (count) {
+      memcpy(names, g_gone->names, count * sizeof(uint64_t));
+      g_gone->count = 0;
+    }
   }
-  if (names.empty()) return;
-  int fd = dial();
+  if (!count) return;
+  int fd = take_plain_connection();
   if (fd < 0) return;
-  for (uint64_t name : names) plain_call(fd, gpulink::kEventUnname, {name});
-  ::close(fd);
+  bool ok = true;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (plain_call(fd, gpulink::kEventUnname, {names[i]}) == kIOReturnNotReady) {
+      ok = false;
+      break;
+    }
+  }
+  give_plain_connection(fd, ok);
 }
 
 int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
@@ -346,7 +416,9 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in);
+    std::vector<uint64_t> more;
+    more.reserve(in.size() + 2);
+    more.insert(more.end(), in.begin(), in.end());
     more.push_back(at);
     more.push_back(length);
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
