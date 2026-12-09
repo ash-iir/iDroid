@@ -84,7 +84,7 @@ int main(void) {
   printf("unwrap as another class: %s\n", kr2 ? "refused" : "accepted");
   bad += kr2 == 0;
 
-  // Nobody is in a sandbox container: the path comes back empty, not untouched.
+  // This test has no app container: the path comes back empty, not untouched.
   char path[1024];
   memset(path, 0xEE, sizeof path);
   int sr = sandbox_container_path_for_pid(getpid(), path, sizeof path);
