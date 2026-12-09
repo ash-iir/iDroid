@@ -438,7 +438,12 @@ func buildRegistry(dt *dtNode) *regNode {
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
+				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
+				// Without this answer Core Animation renders the panel into RGB10A8_2P_XR10, a
+				// framebuffer with its alpha in a second plane. Reading and blending that plane
+				// needs Vulkan features some GPUs lack (Adreno 830: no attachment feedback loop),
+				// and backboardd aborts on the refused pipelines. Single-plane, it renders FP16.
+				{"IOMFBRGBMultiPlaneSupportKey", vBool(false)}}})
 	}
 	platform := &regNode{name: "D27AP", class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),

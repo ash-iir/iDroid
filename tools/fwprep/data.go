@@ -85,6 +85,20 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 			return err
 		}
 	}
+	// No dictation: assistantd is not loaded (disableDaemons), so AFDictationConnection's
+	// availability check fails each time it is asked and answers it with a change of
+	// availability. Spotlight's search header asks again on that change
+	// (-[SPUISearchHeader updateDictationButtonEnabledStatus]), and the two keep each other
+	// going on its main thread: a core's worth of time, all the time Spotlight runs. With the
+	// keyboard's dictation language off, UIKit answers "not functional" without asking.
+	// Managed, as above, so the keyboard settings the system writes keep the user's other keys.
+	if err := os.MkdirAll(managed, 0o755); err != nil {
+		return err
+	}
+	if err := writePlist(filepath.Join(managed, "com.apple.keyboard.preferences.plist"), map[string]any{
+		"DictationLanguagesEnabled": map[string]any{"en_US": false}}); err != nil {
+		return err
+	}
 	if err := stageSystemApps(root); err != nil {
 		return err
 	}

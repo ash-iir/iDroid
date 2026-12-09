@@ -1,3 +1,191 @@
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index b23a0e640c875ff7914dfe6d0874d691b7986fc5..b07981543c5b1014ee43e65bc92381e01a42a5e4 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -347,6 +347,8 @@ pub(crate) struct Arrays {
+     /// Set 2's layout, the second-plane array's, where the device's limits hold it
+     /// (`DeviceProfile::second_planes`).
+     planes_layout: Option<vk::DescriptorSetLayout>,
++    /// Set 2's actual capacity, including the alpha shadow range if its layout was accepted.
++    pub(crate) plane_elements: u32,
+     /// Set 3's layout, the input attachments' ([`with_inputs_layout`]), and the layout of set 2 in
+     /// a pipeline that reads it: set 2's where the device holds it, else an empty one. Made on a
+     /// device without the attachment feedback loop (`crate::render_pass`), which reads a colour
+@@ -382,11 +384,11 @@ impl Arrays {
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, plane_elements, inputs): (bool, u32, bool),
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
++        let arrays = unsafe { made.make(device, counters, (buffers, plane_elements, inputs)) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -459,7 +461,7 @@ impl Arrays {
+             return Ok(Some(set));
+         }
+         // SAFETY: the caller's contract; the layout is the device's.
+-        let (pool, set) = unsafe { make_plane_set(device, layout) }?;
++        let (pool, set) = unsafe { make_plane_set(device, layout, self.plane_elements) }?;
+         counters.rise(Gauge::SecondPlaneSets);
+         *planes = Some((pool, set));
+         Ok(Some(set))
+@@ -527,7 +529,12 @@ impl Arrays {
+         unsafe {
+             self.write_texture(device, index, sampled, storage, second);
+             match (plane, planes) {
+-                (Some(plane), Some(set)) => write_plane(device, set, index, plane),
++                (Some(plane), Some(set)) => {
++                    write_plane(device, set, index, plane);
++                    if displaced && self.plane_elements > TEXTURES {
++                        write_plane(device, set, index + TEXTURES, NULL_PLANE);
++                    }
++                }
+                 (None, _) if displaced => self.null_plane(device, index),
+                 _ => {}
+             }
+@@ -661,6 +668,25 @@ impl Arrays {
+         }
+     }
+ 
++    /// Fills the second half of set 2, leaving the ordinary alpha descriptor intact.
++    /// The caller holds `view` through vacating the index, as for `place_shadow`.
++    pub(crate) unsafe fn place_plane_shadow(
++        &self,
++        device: &ash::Device,
++        counters: &Counters,
++        (index, owner): (u32, Owner),
++        view: vk::ImageView,
++    ) -> Result<(), Error> {
++        let grants = lock(&self.grants);
++        if grants.owns(IndexClass::Texture, index, owner) {
++            let set = unsafe { self.plane_set_made(device, counters) }?
++                .expect("an alpha shadow has a set 2 layout");
++            let plane = (view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
++            unsafe { write_plane(device, set, index + TEXTURES, plane) };
++        }
++        Ok(())
++    }
++
+     /// The texture of `owner` goes from `index`: where it still owns the index, the index is free
+     /// and its elements are null again (the second element too, where `second` says it may hold
+     /// one, and set 2's where set 2 is made), and the descriptor-slot gauge falls. A displaced
+@@ -700,6 +726,9 @@ impl Arrays {
+         if let Some(set) = self.plane_set() {
+             // SAFETY: the caller's contract; the set is the device's.
+             unsafe { write_plane(device, set, index, NULL_PLANE) };
++            if self.plane_elements > TEXTURES {
++                unsafe { write_plane(device, set, index + TEXTURES, NULL_PLANE) };
++            }
+         }
+     }
+ 
+@@ -1118,7 +1147,7 @@ impl Made {
+         &mut self,
+         device: &ash::Device,
+         counters: &Counters,
+-        (buffers, planes, inputs): (bool, bool, bool),
++        (buffers, plane_elements, inputs): (bool, u32, bool),
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings();
+         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
+@@ -1143,19 +1172,32 @@ impl Made {
+             })
+         }?;
+         self.layout = Some(layout);
+-        // Set 2's layout where the device's limits hold the array and the device answers the
+-        // layout supported; none otherwise, and the runtime makes no texture with a second plane.
+-        if planes {
+-            // SAFETY: the device is live, with the sampled-image update-after-bind feature (the
+-            // floor's).
+-            self.planes_layout = unsafe {
+-                with_planes_layout(|info| match supported(device, info, SECOND_PLANE_SET) {
+-                    Ok(()) => (device.create_descriptor_set_layout(info, None))
+-                        .map(Some)
+-                        .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+-                    Err(_) => Ok(None),
+-                })
+-            }?;
++        // A driver can reject the larger layout even within its reported descriptor limits.
++        // Keep ordinary two-plane textures available when only the original layout fits.
++        let mut plane_elements = plane_elements;
++        if plane_elements != 0 {
++            let create = |count| {
++                // SAFETY: the device is live, with sampled-image update-after-bind enabled.
++                unsafe {
++                    with_planes_layout(count, |info| {
++                        match supported(device, info, SECOND_PLANE_SET) {
++                            Ok(()) => device
++                                .create_descriptor_set_layout(info, None)
++                                .map(Some)
++                                .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
++                            Err(_) => Ok(None),
++                        }
++                    })
++                }
++            };
++            self.planes_layout = create(plane_elements)?;
++            if self.planes_layout.is_none() && plane_elements > TEXTURES {
++                plane_elements = TEXTURES;
++                self.planes_layout = create(plane_elements)?;
++            }
++            if self.planes_layout.is_none() {
++                plane_elements = 0;
++            }
+         }
+         // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
+         if inputs {
+@@ -1254,6 +1296,7 @@ impl Made {
+             pool,
+             set,
+             planes_layout: self.planes_layout,
++            plane_elements,
+             inputs: self.inputs,
+             planes: Mutex::new(None),
+             plain,
+@@ -1363,11 +1406,14 @@ pub(crate) unsafe fn supported(
+ /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`TEXTURES`] sampled images
+ /// at every stage, partially bound and updated after bind, also while work that uses the set is
+ /// pending, as set 1's arrays are.
+-pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
++pub(crate) fn with_planes_layout<R>(
++    count: u32,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
+     let bindings = [vk::DescriptorSetLayoutBinding::default()
+         .binding(0)
+         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+-        .descriptor_count(TEXTURES)
++        .descriptor_count(count)
+         .stage_flags(vk::ShaderStageFlags::ALL)];
+     let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
+         | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+@@ -1415,10 +1461,11 @@ pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
+ pub(crate) unsafe fn make_plane_set(
+     device: &ash::Device,
+     layout: vk::DescriptorSetLayout,
++    count: u32,
+ ) -> Result<(vk::DescriptorPool, vk::DescriptorSet), Error> {
+     let sizes = [vk::DescriptorPoolSize {
+         ty: vk::DescriptorType::SAMPLED_IMAGE,
+-        descriptor_count: TEXTURES,
++        descriptor_count: count,
+     }];
+     let info = vk::DescriptorPoolCreateInfo::default()
+         .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+@@ -1447,7 +1494,7 @@ pub(crate) unsafe fn make_plane_set(
+         vk::DescriptorImageInfo::default()
+             .image_view(NULL_PLANE.0)
+             .image_layout(NULL_PLANE.1);
+-        TEXTURES as usize
++        count as usize
+     ];
+     let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
+     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
 index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313e0752cd8 100644
 --- a/crates/metal2vulkan-runtime/src/blit.rs
@@ -32,7 +220,7 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              device.cmd_pipeline_barrier2(
                  command,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..0a0510f2dc89f2fb5a41ff1ecfcc8dbb5b546838 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -266,6 +266,9 @@ pub(crate) struct Core {
@@ -45,7 +233,33 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
      pub(crate) counters: Counters,
      /// What the device's timestamps count.
      pub(crate) ticks: Ticks,
-@@ -941,6 +944,9 @@ impl Device {
+@@ -818,7 +821,15 @@ impl Device {
+         // Whether a kernel reaches its buffer arguments through set 0's storage buffers, and
+         // whether the device's limits hold set 2, the second-plane array.
+         let buffers = translator.profile().binds_kernel_buffers();
+-        let planes = translator.profile().second_planes();
++        let plane_elements = match (
++            capabilities.feedback_loop,
++            translator.profile().alpha_plane_shadows(),
++            translator.profile().second_planes(),
++        ) {
++            (false, true, _) => 2 * floor::TEXTURES,
++            (_, _, true) => floor::TEXTURES,
++            _ => 0,
++        };
+         // A device without the attachment feedback loop reads a colour attachment at the
+         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
+         let inputs = !capabilities.feedback_loop;
+@@ -830,7 +841,7 @@ impl Device {
+                 &device,
+                 &capabilities,
+                 &counters,
+-                (window, buffers, planes, inputs),
++                (window, buffers, plane_elements, inputs),
+             )
+         };
+         let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
+@@ -941,6 +952,9 @@ impl Device {
              arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
              max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
          };
@@ -55,7 +269,7 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
          let resolve_modes = ResolveModes {
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
-@@ -978,6 +984,7 @@ impl Device {
+@@ -978,6 +992,7 @@ impl Device {
              coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
              device_local,
              unified_memory,
@@ -63,7 +277,40 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -1794,7 +1809,7 @@ unsafe fn objects(
+     device: &ash::Device,
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+-    (window, buffers, planes, inputs): (u32, bool, bool, bool),
++    (window, buffers, plane_elements, inputs): (u32, bool, u32, bool),
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -1802,14 +1817,15 @@ unsafe fn objects(
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
+-            Ok(arrays) => arrays,
+-            Err(error) => {
+-                // SAFETY: the completion objects are unused.
+-                unsafe { done.destroy(device) };
+-                return Err(error);
+-            }
+-        };
++        let arrays =
++            match unsafe { Arrays::new(device, counters, (buffers, plane_elements, inputs)) } {
++                Ok(arrays) => arrays,
++                Err(error) => {
++                    // SAFETY: the completion objects are unused.
++                    unsafe { done.destroy(device) };
++                    return Err(error);
++                }
++            };
+         let push = [vk::PushConstantRange {
+             stage_flags: PUSH_STAGES,
+             offset: 0,
+@@ -2031,6 +2047,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -351,8 +598,37 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod encoder;
  mod error;
  mod event;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 45de8de36205079ee291d19411ce04e9ca03bf13..ee17c88c67f7bccb3ea525a6be7e072d1de3c0d7 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -910,6 +910,24 @@ impl Pass {
+             .chain(stencil)
+     }
+ 
++    /// The alpha target whose color attachment is at `color`. The planes are in color order.
++    pub(crate) fn alpha_target(&self, color: usize) -> Option<&Target> {
++        let has_plane = |target: &Option<Target>| {
++            target.as_ref().is_some_and(|target| {
++                formats::second_plane(target.texture.descriptor().pixel_format).is_some()
++            })
++        };
++        if !self.colors.get(color).is_some_and(has_plane) {
++            return None;
++        }
++        self.planes.get(
++            self.colors[..color]
++                .iter()
++                .filter(|target| has_plane(target))
++                .count(),
++        )
++    }
++
+     /// Every attachment's resolve, colors first: the stencil attachment's only where the depth
+     /// attachment does not resolve, whose resolve view it otherwise shares. Walked only where the
+     /// pass is [`resolving`](Pass::resolving).
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc474976339 100644
+index 501fde870372321329312c40629048a296b9b5f9..1c44137ac63d3194c5f3087d47d33664d1582d35 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -1781,10 +1781,23 @@ pub(crate) fn made_through_cache(
@@ -380,11 +656,99 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
+@@ -1828,8 +1841,9 @@ pub(crate) fn interface(
+     let unsupplied = [
+         (
+             views.is_none()
+-                || !(pipeline.layout.sets.iter())
+-                    .all(|set| robust && set.set == 0 || of_the_device(set)),
++                || !(pipeline.layout.sets.iter()).all(|set| {
++                    robust && set.set == 0 || of_the_device(set, crate::floor::TEXTURES)
++                }),
+             KernelInputKind::DescriptorSet,
+         ),
+         (
+@@ -2244,7 +2258,7 @@ pub(crate) fn kernel_robustness(
+ /// `Core::inputs_layout`), which only a device without the attachment feedback loop holds: a
+ /// content of a pipeline whose fragment function reads one is lowered only there
+ /// (`VariantKey::input_attachments`).
+-pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
++pub(crate) fn of_the_device(set: &DescriptorSetLayout, plane_elements: u32) -> bool {
+     match set.set {
+         1 => set.bindings.iter().all(|binding| {
+             let ty: vk::DescriptorType = binding.ty.into();
+@@ -2254,8 +2268,11 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
+         SECOND_PLANE_SET => set.bindings.iter().all(|binding| {
+             let ty: vk::DescriptorType = binding.ty.into();
+             binding.source == BindingSource::IdentityArray
+-                && (binding.binding, ty, binding.count)
+-                    == (0, vk::DescriptorType::SAMPLED_IMAGE, crate::floor::TEXTURES)
++                && binding.binding == 0
++                && ty == vk::DescriptorType::SAMPLED_IMAGE
++                && (binding.count == crate::floor::TEXTURES
++                    || binding.count == 2 * crate::floor::TEXTURES)
++                && binding.count <= plane_elements
+         }),
+         INPUT_ATTACHMENT_SET => set.bindings.iter().all(|binding| {
+             let ty: vk::DescriptorType = binding.ty.into();
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b537d774f 100644
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..f44aa594dd4a34b21c07ed7ae0c3eadddc162862 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2909,12 +2909,37 @@ impl RenderCompiled {
+@@ -774,7 +774,13 @@ impl Bare {
+         content: &Content,
+     ) -> Result<(Vec<Module>, Vec<Module>), Error> {
+         let mesh = content.mesh;
+-        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some())?;
++        let (of_bare, _) = draws(
++            bare,
++            window,
++            content.made_for.0,
++            mesh.is_some(),
++            core.arrays.plane_elements,
++        )?;
+         let agree = !of_bare.inputs
+             && of_bare.buffers == own.buffers
+             && of_bare.textures == own.textures
+@@ -1321,9 +1327,15 @@ fn draws(
+     (nonzero_first_instance, window): (bool, u32),
+     arrays: u8,
+     mesh: bool,
++    plane_elements: u32,
+ ) -> Result<(Draws, Numbering), Error> {
+     let translated = &pipeline.interface;
+-    if !pipeline.layout.sets.iter().all(of_the_device) {
++    if !pipeline
++        .layout
++        .sets
++        .iter()
++        .all(|set| of_the_device(set, plane_elements))
++    {
+         return Err(draw_input(DrawInputCause::DescriptorSet));
+     }
+     let table = |stage| match (stage, mesh) {
+@@ -2199,13 +2211,13 @@ impl RenderCompiled {
+             .supports_non_zero_first_instance;
+         let window = translator.profile().push_window();
+         let window = (nonzero_first_instance, window);
+-        let (draws, (numbered, constexprs)) =
+-            draws(pipeline, window, content.made_for.0, mesh.is_some())?;
+-        // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+-        // makes such a texture.
+-        if draws.planes && core.planes_layout.is_none() {
+-            return Err(draw_input(DrawInputCause::DescriptorSet));
+-        }
++        let (draws, (numbered, constexprs)) = draws(
++            pipeline,
++            window,
++            content.made_for.0,
++            mesh.is_some(),
++            core.arrays.plane_elements,
++        )?;
+         let samples = content.samples;
+         let mut stages = Vec::new();
+         let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
+@@ -2909,12 +2921,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -424,7 +788,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      }
  }
  
-@@ -2973,6 +2998,13 @@ fn stage_module(
+@@ -2973,6 +3010,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -438,6 +802,211 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      Ok(Module {
          module,
          entry,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..1dd27ebece5cb7da84ddb1aa1f287620a7fd7b15 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -46,7 +46,8 @@
+ //! device (`crate::texture`'s `Plan::plane_loop`), and its pass renders it there, so a draw whose
+ //! `[[color(n)]]` read takes the attachment's alpha (`PushField::FetchedPlane`) reads the plane
+ //! through its set-2 element with no move; the global barriers that order the colour plane's reads
+-//! order the plane's too.
++//! order the plane's too. Without the loop, the draw copies the separate alpha image through the
++//! same shadow mechanism as the color image and reads it through a separate descriptor.
+ //!
+ //! What such a draw reads that an earlier draw of the pass rendered, Metal orders by a memory
+ //! barrier between the two. A memory barrier after draws that wrote no memory, where the pass
+@@ -534,6 +535,8 @@ impl InPlace {
+ /// what it reads (`crate::shadow`).
+ struct ShadowRead {
+     texture: Arc<TextureInner>,
++    image: vk::Image,
++    alpha: bool,
+     areas: Vec<Area>,
+     /// The read is at the fragment's own pixel: through a slot the fragment function reads only
+     /// there, or a colour attachment it fetches; else of every level and layer the texture
+@@ -2671,22 +2674,33 @@ impl RenderCommandEncoder {
+     fn shadow_copies(&mut self, reads: &[ShadowRead]) -> Result<(), Error> {
+         // Every shadow first: a failure leaves what each holds as it was.
+         let mut places = Vec::with_capacity(reads.len());
+-        for ShadowRead { texture, .. } in reads {
+-            let Some(shadow) = texture.shadow()? else {
++        for ShadowRead {
++            texture,
++            image,
++            alpha,
++            ..
++        } in reads
++        {
++            let shadow = if *alpha {
++                texture.alpha_shadow()?
++            } else {
++                texture.shadow()?
++            };
++            let Some(shadow) = shadow else {
+                 return Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::AttachmentRead,
+                 }));
+             };
+             let hazard = texture.hazard_id();
+-            let known = (self.shadowed.iter()).position(|s| s.hazard == hazard);
++            let known = self.shadowed.iter().position(|s| s.image == *image);
+             let place = match known {
+                 Some(place) => place,
+                 None => {
+                     let target = (self.pass.targets())
+-                        .find(|t| t.texture.hazard_id() == hazard)
++                        .find(|t| t.attachment.image == *image)
+                         .expect("an attachment a draw reads is one of its pass's");
+                     let a = &target.attachment;
+-                    let same = texture.shadow_format() == Some(a.format);
++                    let same = *alpha || texture.shadow_format() == Some(a.format);
+                     let resolved = self.pass.resolving
+                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
+                     self.shadowed.push(Shadowed {
+@@ -2697,7 +2711,11 @@ impl RenderCommandEncoder {
+                         rendered: (a.level, a.layer),
+                         layout: target.layout,
+                         home: a.home,
+-                        texel: target.texture.texel_bytes(),
++                        texel: if *alpha {
++                            1
++                        } else {
++                            target.texture.texel_bytes()
++                        },
+                         held: Held::default(),
+                         cleared: target.clear_color().filter(|_| same),
+                         resolved,
+@@ -4463,8 +4481,8 @@ impl RenderCommandEncoder {
+     ///
+     /// A colour attachment the fragment function reads (`Draws::fetched`) is read so through its
+     /// texture, at the fragment's own pixel, and an `RGB10A8_2P_XR10` one whose alpha it reads
+-    /// (`Draws::planes_fetched`) through its alpha plane's set-2 element too, the plane at home in
+-    /// the feedback layout, in which the pass renders it.
++    /// (`Draws::planes_fetched`) through its alpha plane's set-2 element, either the plane in the
++    /// feedback layout or its sampled shadow.
+     ///
+     /// Err: [`Gap::Draw`] of [`DrawKind::AttachmentRead`] for a read the device cannot make, and of
+     /// [`DrawKind::FetchedAttachment`] for a colour attachment the fragment function cannot read
+@@ -4534,6 +4552,8 @@ impl RenderCommandEncoder {
+                     .then_some(drawn);
+                 found.shadow_reads.push(ShadowRead {
+                     texture: texture.clone(),
++                    image: a.image,
++                    alpha: false,
+                     areas: texture.read_areas(own),
+                     own_pixel: own.is_some(),
+                 });
+@@ -4559,10 +4579,8 @@ impl RenderCommandEncoder {
+         // one in a multisampled pass), or a 2D array texture (a multisampled one) the function
+         // fetches at layer 0 (`Draws::arrays`) where the pass renders one layer, whose first level
+         // and layer the pass renders, which a shader reaches and the device reads attachments
+-        // through, and whose image no other attachment of the pass shares (a surface's planes
+-        // share one hazard id). An `RGB10A8_2P_XR10` attachment's own alpha plane
+-        // (`Pass::planes`) shares its texture's hazard id and not the image the read reaches, its
+-        // colour plane's.
++        // through. Its alpha plane is paired with the color by attachment index because placements
++        // of the two images over a buffer can have different hazard IDs.
+         for &color in &draws.fetched {
+             let fetched = || {
+                 Err(Error::Unsupported(Gap::Draw {
+@@ -4589,9 +4607,9 @@ impl RenderCommandEncoder {
+             let texture = &target.texture;
+             let a = &target.attachment;
+             let hazard = texture.hazard_id();
+-            let planes = (self.pass.planes.iter())
+-                .filter(|p| p.texture.hazard_id() == hazard)
+-                .count();
++            let plane = self.pass.alpha_target(color as usize);
++            let fetch_alpha = draws.planes_fetched.binary_search(&color).is_ok();
++            let alpha_hazard = plane.filter(|_| fetch_alpha).map(|p| p.texture.hazard_id());
+             let arrayed = draws.arrays & 1 << color != 0;
+             let shaped = match texture.descriptor().texture_type {
+                 crate::TextureType::Type2D | crate::TextureType::Type2DMultisample => !arrayed,
+@@ -4605,26 +4623,40 @@ impl RenderCommandEncoder {
+                 && texture.attachment_reads()
+                 && texture.base() == [a.level, a.layer]
+                 && texture.second_resource_id().index != 0
+-                && (self.pass.targets())
+-                    .filter(|t| t.texture.hazard_id() == hazard)
+-                    .count()
+-                    == 1 + planes;
++                && !(self.pass.targets()).any(|t| {
++                    !std::ptr::eq(t, target)
++                        && plane.is_none_or(|p| !std::ptr::eq(t, p))
++                        && (t.texture.hazard_id() == hazard
++                            || alpha_hazard == Some(t.texture.hazard_id()))
++                });
+             if !readable {
+                 return fetched();
+             }
+-            // Its alpha plane, read through its set-2 element, which holds the plane at home in
+-            // the feedback layout, the layout the pass renders it in: where the device's image
+-            // format query made the plane so (`Plan::plane_loop`).
+-            if draws.planes_fetched.binary_search(&color).is_ok() {
+-                let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+-                let plane = (self.pass.planes.iter()).find(|p| p.texture.hazard_id() == hazard);
+-                if !texture.looped() || plane.is_none_or(|p| p.layout != looped) {
++            if fetch_alpha {
++                let Some(plane) = plane else {
++                    return fetched();
++                };
++                if texture.looped() {
++                    if plane.layout != vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT {
++                        return fetched();
++                    }
++                } else if !self.core.feedback_loop && plane.stand_in.is_none() {
++                    found.shadow_reads.push(ShadowRead {
++                        texture: TextureObject::object(texture).clone(),
++                        image: plane.attachment.image,
++                        alpha: true,
++                        areas: texture.read_areas(Some(drawn)),
++                        own_pixel: true,
++                    });
++                } else {
+                     return fetched();
+                 }
+             }
+             if !texture.looped() {
+                 found.shadow_reads.push(ShadowRead {
+                     texture: TextureObject::object(texture).clone(),
++                    image: a.image,
++                    alpha: false,
+                     areas: texture.read_areas(Some(drawn)),
+                     own_pixel: true,
+                 });
+@@ -4882,9 +4914,8 @@ impl RenderCommandEncoder {
+         }
+         if let Some(found) = reads {
+             let held = |read: &ShadowRead| {
+-                let hazard = read.texture.hazard_id();
+                 (self.shadowed.iter())
+-                    .find(|s| s.hazard == hazard)
++                    .find(|s| s.image == read.image)
+                     .map_or_else(
+                         || Held::default().holds(&read.areas),
+                         |s| s.held.holds(&read.areas),
+@@ -5506,13 +5537,17 @@ fn fill_push(
+                 };
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }
+-            // The pass's attachment's texture's own index, whose set-2 element is its alpha
+-            // plane, which the draw's attachment reads checked (`attachment_reads`).
++            // Set 2's first half holds alpha in feedback layout, its second half the shadow.
+             FieldValue::FetchedPlane(color) => {
+                 let index = (pass.colors.get(color as usize))
+                     .and_then(Option::as_ref)
+                     .map_or(0, |target| {
+-                        TextureObject::gpu_resource_id(&target.texture).index
++                        let index = TextureObject::gpu_resource_id(&target.texture).index;
++                        if target.texture.looped() {
++                            index
++                        } else {
++                            index + crate::floor::TEXTURES
++                        }
+                     });
+                 bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+             }
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
@@ -452,6 +1021,40 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
          })
      }
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index ecc34d18a14bea646f2938679f31ec18086e1222..360173375cfce7f183e059f46f916c81fd16bf94 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -227,7 +227,7 @@ mod on_device {
+             .unwrap_or_else(|error| panic!("{name}: {error}"));
+             println!("floor: {name}: set layouts 0 and 1 supported");
+             if device.core().translator.profile().second_planes() {
+-                with_planes_layout(|info| {
++                with_planes_layout(device.core().arrays.plane_elements, |info| {
+                     // SAFETY: the device is live, with the floor's features.
+                     unsafe { supported(raw, info, 2) }
+                 })
+@@ -271,7 +271,7 @@ mod on_device {
+             let start = Instant::now();
+             // SAFETY: the device is live and made at the floor.
+             let buffers = core.translator.profile().binds_kernel_buffers();
+-            let planes = core.translator.profile().second_planes();
++            let planes = core.arrays.plane_elements;
+             let inputs = !core.feedback_loop;
+             let made = (buffers, planes, inputs);
+             let second = unsafe { Arrays::new(&core.device, &counters, made) }
+@@ -381,8 +381,9 @@ mod on_device {
+             for run in grown.iter_mut() {
+                 let before = memory_in_use(&instance, physical.raw());
+                 // SAFETY: the device is live, with `nullDescriptor`, and the layout is its set 2's.
+-                let (pool, _) = unsafe { make_plane_set(&core.device, layout) }
+-                    .unwrap_or_else(|error| panic!("{name}: set 2: {error}"));
++                let (pool, _) =
++                    unsafe { make_plane_set(&core.device, layout, core.arrays.plane_elements) }
++                        .unwrap_or_else(|error| panic!("{name}: set 2: {error}"));
+                 let after = memory_in_use(&instance, physical.raw());
+                 // SAFETY: nothing used the set; destroying the pool frees it.
+                 unsafe { core.device.destroy_descriptor_pool(pool, None) };
 diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
 index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memory.rs
@@ -490,3 +1093,770 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+diff --git a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+index 69d2c1e0d9f53480831dc6427b031b35c3ac6669..40f21ca58d10c48f894d5afb5baab350a802c7c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
++++ b/crates/metal2vulkan-runtime/src/tests/two_plane_targets.rs
+@@ -322,6 +322,60 @@ mod on_device {
+         });
+     }
+ 
++    #[test]
++    fn framebuffer_fetch_reads_alpha_after_each_draw() {
++        let (Some(vertex), Some(fetch), Some(reads)) = (
++            library(&engine_dir().join("color_groups.ll")),
++            library(&engine_dir().join("exf_fetch_blend.ll")),
++            library(&engine_dir().join("fpv_swizzled_reads.ll")),
++        ) else {
++            return;
++        };
++        let function = |library: &Library, entry| {
++            StageSource::Function(FunctionDescriptor::new(library.function(entry).unwrap()))
++        };
++        let mut descriptor = RenderPipelineDescriptor::new(function(&vertex, "cg_cover"));
++        descriptor.fragment = Some(function(&fetch, "exf_fetch_blend"));
++        descriptor.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
++        each_device("two-plane framebuffer fetch", |name, _, device| {
++            let core = device.core();
++            if core.arrays.planes_layout().is_none()
++                || (!core.feedback_loop && core.arrays.plane_elements <= crate::floor::TEXTURES)
++            {
++                println!("{name}: alpha shadow descriptors unavailable");
++                return;
++            }
++            let _textures = device.grant_indices(IndexClass::Texture, 1, 2).unwrap();
++            let owned = target(&device, 1);
++            let surface = (!core.feedback_loop).then(|| copied_alpha_target(name, &device));
++            let pipeline = state(name, &device, &descriptor);
++            let queue = device.new_command_queue(1).unwrap();
++            for (target, label) in std::iter::once((&owned, "owned"))
++                .chain(surface.as_ref().map(|surface| (surface, "surface")))
++            {
++                for (draws, expected) in [(1, 64), (2, 0)] {
++                    let command = queue.command_buffer().unwrap();
++                    let d = pass(&[Some(target)], Some([0.0, 0.0, 0.0, 1.0]));
++                    let mut encoder = command.render_command_encoder(&d).unwrap();
++                    encoder.set_render_pipeline_state(&pipeline).unwrap();
++                    for _ in 0..draws {
++                        encoder
++                            .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                            .unwrap();
++                    }
++                    encoder.end_encoding();
++                    run(name, &command);
++                    for alpha in plane_bytes(name, &device, &reads, target) {
++                        assert!(
++                            alpha.abs_diff(expected) <= 1,
++                            "{name} {label}: draw {draws}: alpha {alpha}"
++                        );
++                    }
++                }
++            }
++        });
++    }
++
+     /// A texture of the format is 2D, and one that shaders read is unswizzled, at its make and in
+     /// the heap's answer: a function's read takes its alpha from the plane at a 2D image's sites
+     /// into the alpha lane. A 2D array is the format's gap; a swizzled one that shaders read is
+@@ -602,6 +656,54 @@ mod on_device {
+         (device.new_buffer(block.id, 0, len, None)).unwrap_or_else(|e| panic!("{name}: {e}"))
+     }
+ 
++    /// Force both surface planes to be copied by choosing valid strides different from the
++    /// optimal linear image's stride. Their images then have distinct hazard IDs.
++    fn copied_alpha_target(name: &str, device: &Device) -> Texture {
++        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
++        let descriptor = |format| {
++            let mut d = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
++            d.usage = TARGET;
++            d
++        };
++        let planes = [descriptor(TWO), descriptor(PixelFormat::R8Unorm)];
++        let align = planes.map(|d| {
++            device
++                .minimum_linear_texture_alignment(d.pixel_format)
++                .unwrap()
++        });
++        let mut rows = [
++            u64::from(4 * SIDE).next_multiple_of(align[0]),
++            u64::from(SIDE).next_multiple_of(align[1]),
++        ];
++        let memory = device.linear_memory_alignment(&planes[1]).unwrap_or(4096);
++        let at = [
++            0,
++            ((rows[0] + align[0]) * u64::from(SIDE)).next_multiple_of(memory),
++        ];
++        let buffer = surface(name, device, at[1] + (rows[1] + align[1]) * u64::from(SIDE));
++        for (i, d) in planes.iter().enumerate() {
++            if buffer
++                .texture_copy_cause(d, at[i], rows[i])
++                .unwrap()
++                .is_none()
++            {
++                rows[i] += align[i];
++            }
++            assert!(buffer
++                .texture_copy_cause(d, at[i], rows[i])
++                .unwrap()
++                .is_some());
++        }
++        buffer
++            .new_ycbcr_texture(
++                &planes[0],
++                Some(2),
++                [(at[0], rows[0]), (at[1], rows[1])],
++                (YCbCrRange::Full, YCbCrMatrix::Bt601),
++            )
++            .unwrap()
++    }
++
+     /// The colour word and alpha byte the surface holds at texel `(x, y)` before any pass: three
+     /// codes across the 10-bit range, its top two bits zero, and a byte.
+     fn surface_texel(x: u32, y: u32) -> (u32, u8) {
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..a235ba5c8ea7e90797f861d26f4e78aea9d45bed 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -372,6 +372,7 @@ struct ShadowView {
+     range: vk::ImageSubresourceRange,
+     /// Made at the first draw that reads through it, and freed with the texture.
+     view: Mutex<Option<vk::ImageView>>,
++    plane: Mutex<Option<vk::ImageView>>,
+ }
+ 
+ impl ShadowView {
+@@ -391,6 +392,7 @@ impl ShadowView {
+             components,
+             range: range(aspect),
+             view: Mutex::new(None),
++            plane: Mutex::new(None),
+         })
+     }
+ }
+@@ -1492,6 +1494,16 @@ impl Drop for TextureInner {
+         if let Some(view) = shadow {
+             core.pool.release(core, Free::ShadowView(view));
+         }
++        let plane = self.shadow.as_mut().and_then(|shadow| {
++            shadow
++                .plane
++                .get_mut()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++                .take()
++        });
++        if let Some(view) = plane {
++            core.pool.release(core, Free::ShadowView(view));
++        }
+         // Its run's elements go null before its views go.
+         let levels = (self.levels.get_mut())
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -2798,6 +2810,8 @@ struct Plan {
+     /// query makes the plane with the sampled and feedback usages at the texture's extent
+     /// ([`planned`]).
+     plane_loop: bool,
++    /// The renderable alpha plane can be copied into a sampled shadow after rendering.
++    plane_copy: bool,
+ }
+ 
+ impl Plan {
+@@ -2854,6 +2868,10 @@ impl Plan {
+     /// query of an optimal image of the plan's format, flags and view formats, with the shadow's
+     /// usage.
+     fn shadow_offered(&self, core: &Core, shape: &Shape) -> bool {
++        self.shadow_properties(core, shape).is_some()
++    }
++
++    fn shadow_properties(&self, core: &Core, shape: &Shape) -> Option<vk::ImageFormatProperties> {
+         let mut list = self.format_list();
+         let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+             .format(self.image_format())
+@@ -2864,7 +2882,7 @@ impl Plan {
+         if !self.view_formats.is_empty() {
+             info = info.push_next(&mut list);
+         }
+-        core.image_format_properties(&info).is_some()
++        core.image_format_properties(&info)
+     }
+ 
+     /// The plan of the image's shadow (`crate::shadow`): its format, samples and aspects, with
+@@ -2923,6 +2941,9 @@ impl Plan {
+         if looped {
+             usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+         }
++        if render && self.plane_copy {
++            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
++        }
+         Plan {
+             format,
+             usage,
+@@ -3882,6 +3903,23 @@ fn planned(
+             plan.plane_loop = fits(&core.image_format_properties(&info));
+         }
+     }
++    if attachment_reads && !looped && core.arrays.plane_elements > crate::floor::TEXTURES {
++        plan.plane_copy = true;
++        if let Some(second) = plan.second_of(d) {
++            let info = vk::PhysicalDeviceImageFormatInfo2::default()
++                .format(second.format)
++                .ty(shape.image_type)
++                .tiling(vk::ImageTiling::OPTIMAL)
++                .usage(second.usage)
++                .flags(second.flags(shape));
++            plan.plane_copy = [
++                core.image_format_properties(&info),
++                second.shadow_properties(core, shape),
++            ]
++            .iter()
++            .all(|p| fits(p) && p.is_some_and(|p| d.mipmap_level_count <= p.max_mip_levels));
++        }
++    }
+     if !plan.read && !attachment_reads {
+         plan.sampled = None;
+     }
+@@ -4171,6 +4209,7 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+         linear_loop: false,
+         linear_inputs: false,
+         plane_loop: false,
++        plane_copy: false,
+     })
+ }
+ 
+@@ -4429,7 +4468,15 @@ fn second_plane(
+         storage: None,
+         home: plan.home,
+         attachment_reads: false,
+-        shadowing: None,
++        shadowing: plan
++            .usage
++            .contains(vk::ImageUsageFlags::TRANSFER_SRC)
++            .then(|| {
++                Box::new(Shadowing {
++                    made: (*d, *shape, plan.shadow()),
++                    shadow: Mutex::new(None),
++                })
++            }),
+         shadow: false,
+         resolving: None,
+         aspects: plan.aspects,
+@@ -5278,6 +5325,57 @@ impl TextureInner {
+             .map(|planes| &planes.plane)
+     }
+ 
++    /// The separate alpha image, either private or backed by the surface's second plane.
++    fn alpha_image(&self) -> Option<&Image> {
++        self.alpha_plane()
++            .map(|alpha| alpha.inner.imaged().as_ref())
++            .or_else(|| self.imaged().plane.as_deref())
++    }
++
++    /// Publishes a sampled view of the alpha shadow alongside the texture's normal set-2 entry.
++    pub(crate) fn alpha_shadow(&self) -> Result<Option<vk::Image>, Error> {
++        let (Some(at), Some(index), Some(alpha)) = (&self.shadow, self.index, self.alpha_image())
++        else {
++            return Ok(None);
++        };
++        let core = &self.core;
++        if core.arrays.plane_elements <= crate::floor::TEXTURES
++            || core.arrays.planes_layout().is_none()
++        {
++            return Ok(None);
++        }
++        let Some(shadow) = alpha.shadow()? else {
++            return Ok(None);
++        };
++        let mut view = lock(&at.plane);
++        if view.is_none() {
++            // SAFETY: the shadow is a sampled image with the alpha plane's format and range.
++            let made = unsafe {
++                image_view(
++                    core,
++                    shadow,
++                    at.view_type,
++                    alpha.format,
++                    vk::ComponentMapping::default(),
++                    at.range,
++                    None,
++                )
++            }?;
++            // SAFETY: the view lives with its texture, whose index owns this descriptor.
++            let placed = unsafe {
++                core.arrays
++                    .place_plane_shadow(&core.device, &core.counters, index, made)
++            };
++            if let Err(error) = placed {
++                // SAFETY: the set could not be allocated, so nothing references the view.
++                unsafe { core.device.destroy_image_view(made, None) };
++                return Err(error);
++            }
++            *view = Some(made);
++        }
++        Ok(Some(shadow))
++    }
++
+     /// Whether a copy of its bytes moves its own image alone: every texture's but a two-plane
+     /// YCbCr texture's, whose texels its two planes hold. A texture of a format with a second
+     /// plane of its own moves its colour words alone, as Metal's copies do, over a surface too.
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index a5f161a1a662fcea108741d142f8acabb8c3f7cf..ba0bca5bef0133b8572b8a04b4b14299a07f8606 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-62f4dd0f0b1a807a6deaa8e7bde98aa30231bb90ced5ff24cb83969ca33ea841
++dd51d186dd86ce4f85f59e395686cfaec15a8b1e1145f9ee3474012d2fcaa5ca
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index d7e51033c8ddd41330ad71dea4641ce2750312bc..eeb6a7f3f2bb306c853bab545ea213cb97ba8645 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2423;
++pub const SEMANTICS_VERSION: u32 = 2424;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 624;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2595;
++pub const RUNTIME_VERSION: u32 = 2596;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 838a8c8dd1ad77731a35b5854613656691745334..1d369e79300b14655f8726e93fb983b3a86187c0 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -160,9 +160,10 @@ impl DeviceProfile {
+     /// and per set, 262,144 sampled images (the sampled-image array's textures and second
+     /// elements, the uniform texel buffers, and the second planes, 65,536 each); per stage, the
+     /// resources those, 196,608 storage images (the storage-image array's textures and level
+-    /// elements and the storage texel buffers) and the device's `maxColorAttachments`; and in all
+-    /// pools those with 24,000 sampler descriptors. A device that answers otherwise holds no such
+-    /// array: the format mapping refuses it a texture of a format held in two planes, naming the
++    /// elements and the storage texel buffers), and the larger of the fragment attachment count
++    /// and compute buffer bindings. In all pools those images and 24,000 sampler descriptors. A
++    /// device below these limits holds no such array: the format mapping refuses a texture held
++    /// in two planes, naming the
+     /// first limit it misses, and a layout whose stages read a second plane is refused the same
+     /// way. The runtime's floor holds 196,608 sampled images, so a device can meet the floor and
+     /// not hold the array.
+@@ -170,24 +171,44 @@ impl DeviceProfile {
+         self.second_plane_limit().is_none()
+     }
+ 
++    /// Whether set 2 can also hold a shadow of each texture's alpha plane for framebuffer fetch.
++    #[doc(hidden)]
++    pub fn alpha_plane_shadows(&self) -> bool {
++        self.alpha_shadow_limit().is_none()
++    }
++
++    pub(crate) fn alpha_shadow_limit(&self) -> Option<Capability> {
++        self.plane_sampled_limit(crate::pipeline::link::IDENTITY_TEXTURES)
++    }
++
+     /// The first limit of [`second_planes`](Self::second_planes) the device misses, as a
+     /// refusal names it: the limit, the count the array needs and the device's.
+     pub(crate) fn second_plane_limit(&self) -> Option<Capability> {
++        self.plane_sampled_limit(0)
++    }
++
++    fn plane_sampled_limit(&self, extra: u32) -> Option<Capability> {
+         use crate::pipeline::link::{
+             IDENTITY_SAMPLER_DESCRIPTORS as SAMPLERS, IDENTITY_STORAGE_IMAGES as STORAGE,
+             SECOND_PLANE_SAMPLED_IMAGES as SAMPLED,
+         };
+         let l = &self.fields.limits;
+-        let resources = (SAMPLED + STORAGE).saturating_add(l.max_color_attachments);
++        let sampled = SAMPLED + extra;
++        let compute = if self.binds_kernel_buffers() {
++            KERNEL_BUFFER_BINDINGS
++        } else {
++            0
++        };
++        let resources = (sampled + STORAGE).saturating_add(l.max_color_attachments.max(compute));
+         [
+             (
+                 VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
+-                SAMPLED,
++                sampled,
+                 l.max_per_stage_descriptor_update_after_bind_sampled_images,
+             ),
+             (
+                 VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
+-                SAMPLED,
++                sampled,
+                 l.max_descriptor_set_update_after_bind_sampled_images,
+             ),
+             (
+@@ -197,7 +218,7 @@ impl DeviceProfile {
+             ),
+             (
+                 VkLimit::MaxUpdateAfterBindDescriptorsInAllPools,
+-                SAMPLED + STORAGE + SAMPLERS,
++                sampled + STORAGE + SAMPLERS,
+                 l.max_update_after_bind_descriptors_in_all_pools,
+             ),
+         ]
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 5e8a7a5ad142192542c45982b8524ace3c4eb94f..8e106f6b54bdae1941e56f1181eeddcd1938795d 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -33,12 +33,10 @@
+ //! code of each draw: the function records `PrecisionNote::ExtendedRangeFetch`. A read of an
+ //! `RGB10A8_2P_XR10` attachment whose function may use its alpha lane ([`reads_alpha_lane`])
+ //! reads that lane from the attachment's alpha plane too: its set-2 element, which the consumer
+-//! pushes (`PushField::FetchedPlane`) and which holds the plane in the attachment feedback layout,
+-//! fetched at the same pixel, its byte's value rounded to `half` ([`plane_alpha`]); Metal's tile
+-//! holds the `half` the draw wrote there too, so the read is within half a byte step of it, under
+-//! the same note. A device without the attachment feedback loop refuses it, as needing
+-//! `VkFeature::AttachmentFeedbackLoopLayout`, at the attachment; a read of such an attachment
+-//! through a 2D array view is not implemented (`Feature::Format`, its cause
++//! pushes (`PushField::FetchedPlane`), fetched at the same pixel. The consumer can bind the plane
++//! in feedback layout or bind a copy made before the draw. Metal holds the `half` the draw wrote
++//! there too, so the byte's value rounded to `half` is within half a byte step of it, under the
++//! same note. The read through a 2D array view is not implemented (`Feature::Format`, its cause
+ //! `FormatCause::TwoPlaneAlphaRead`, at the attachment). An integer read of one is Metal's
+ //! pipeline error.
+ //!
+@@ -228,7 +226,7 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+     }
+     // Read in place where the render pass takes the color as its input attachment: a 2D
+     // element's read of the input's class (`fragment::input`). An alpha-plane read takes its
+-    // element, which the attachment feedback loop alone holds at home.
++    // element of set 2, separate from the color plane.
+     let class = cx.families.fragment.texture_fetches.get(&color).copied();
+     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
+         if !class.arrayed && !plane && class.sampled_type == input {
+@@ -261,9 +259,9 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+ /// interface names the attachment among its extended-range colors, which link holds to the
+ /// pipeline's (`color_writes::check`), and whether the read takes its alpha from the attachment's
+ /// alpha plane: a read of an `RGB10A8_2P_XR10` attachment that may use its alpha lane. An integer
+-/// read is Metal's pipeline error. Such an alpha read needs the attachment feedback loop, in which
+-/// the alpha plane is at home (`VkFeature::AttachmentFeedbackLoopLayout`), and is not implemented
+-/// through a 2D array view (`LoweringInputs::arrayed_fetches`, naming
++/// read is Metal's pipeline error. Such an alpha read needs the attachment feedback loop or room
++/// for the alpha plane's copy, and is not implemented through a 2D array view
++/// (`LoweringInputs::arrayed_fetches`, naming
+ /// `FormatCause::TwoPlaneAlphaRead`): the second-plane array's elements are 2D views.
+ fn extended_unorm_read(
+     cx: &mut SelectCx<'_>,
+@@ -287,7 +285,10 @@ fn extended_unorm_read(
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+     let looped = VkFeature::AttachmentFeedbackLoopLayout;
+-    if plane && !cx.profile.fields().enabled.features.contains(&looped) {
++    if plane
++        && !cx.profile.fields().enabled.features.contains(&looped)
++        && !cx.profile.alpha_plane_shadows()
++    {
+         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
+         return Err(refused.at_attachment(Attachment::Color(color)).into());
+     }
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index ef4c699d4d927c5fd86d7d0c1180601b786ffbc3..a31c87cbb803401bc1760b4bdca266acdacd310f 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -277,7 +277,16 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+     }
+     coverage::finish(cx)?;
+     let interlock = if rog::declared(cx) {
+-        Some(rog::mode(cx)?)
++        match rog::mode(cx) {
++            Ok(mode) => Some(mode),
++            // iDroid: a device without fragment shader pixel interlock (Adreno 830) would refuse
++            // the function, and Core Animation's inplace_copy (a raster order group on the
++            // texture it reads and writes) aborts backboardd with it. Each of its fragments
++            // reads and writes its own pixel, so the body runs unordered instead: overlapping
++            // fragments of one draw may race, where Metal would order them.
++            Err(_) if cx.stage == Stage::Fragment => None,
++            Err(e) => return Err(e),
++        }
+     } else {
+         None
+     };
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 8bd9c538a1bd350e6680ba82e11ef7cb18582787..8d589547ac298ec3ad959e0218368437cdbb0666 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -75,7 +75,7 @@ use crate::pipeline::layout::{
+ };
+ use crate::pipeline::stage_io::StageBuiltin;
+ use crate::pipeline::sym::{
+-    HandleClass, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
++    HandleClass, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
+ };
+ use crate::pipeline::sym::{Symbol, VaryingKey};
+ use crate::pipeline::vertex::VertexInputState;
+@@ -826,7 +826,17 @@ fn layout(
+         });
+     }
+     check_set_limits(&bindings, p)?;
+-    let planes_set = second_plane_set(&heap, table, p)?;
++    let alpha_shadow = !p
++        .enabled()
++        .features
++        .contains(&crate::device::requirements::VkFeature::AttachmentFeedbackLoopLayout)
++        && ifaces.iter().any(|i| {
++            i.push
++                .fields
++                .iter()
++                .any(|f| matches!(f.field, PushField::FetchedPlane { .. }))
++        });
++    let planes_set = second_plane_set(&heap, table, p, alpha_shadow)?;
+     let heap_set = match heap.is_empty() {
+         true => None,
+         false => Some(identity_set(&heap, table)?),
+@@ -1095,6 +1105,7 @@ fn second_plane_set(
+     heap: &BTreeMap<HandleClass, HeapDecl>,
+     table: &mut LinkTable,
+     p: &DeviceProfile,
++    alpha_shadow: bool,
+ ) -> Result<Option<DescriptorSetLayout>, Error> {
+     let mut declared = false;
+     for (class, h) in heap {
+@@ -1112,7 +1123,12 @@ fn second_plane_set(
+     if !declared {
+         return Ok(None);
+     }
+-    if let Some(missed) = p.second_plane_limit() {
++    let missed = if alpha_shadow {
++        p.alpha_shadow_limit()
++    } else {
++        p.second_plane_limit()
++    };
++    if let Some(missed) = missed {
+         return Err(Unsupported::needs(Feature::DescriptorCount, missed).into());
+     }
+     Ok(Some(DescriptorSetLayout {
+@@ -1120,7 +1136,11 @@ fn second_plane_set(
+         bindings: vec![DescriptorBinding {
+             binding: 0,
+             ty: vk::DescriptorType::SAMPLED_IMAGE,
+-            count: IDENTITY_TEXTURES,
++            count: if alpha_shadow {
++                2 * IDENTITY_TEXTURES
++            } else {
++                IDENTITY_TEXTURES
++            },
+             stages: vk::ShaderStageFlags::ALL,
+             source: BindingSource::IdentityArray,
+             flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index ee6298998521e63469bd69ebe125d6f79957b6fc..db3fbc6d6d93a6175ab1fd710d38a4bc5147a014 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -1239,7 +1239,11 @@ fn check_outputs(
+     }
+     // VUID-RuntimeSpirv-Fragment-06427: with dual-source blending, the attachments written stay
+     // within the dual-source limit.
+-    if written.len() as u64 > u64::from(max) {
++    // iDroid experiment: Core Animation's path_blit blends color(0) with its second output and
++    // writes two more attachments plainly. Drivers with a limit of 1 (Adreno 830) would refuse
++    // the pipeline, and backboardd aborts on the refusal; where only attachment 0 reads a second
++    // output, the pipeline is built outside the VUID instead.
++    if written.len() as u64 > u64::from(max) && dual != [0] {
+         return Err(over(written.len() as u64));
+     }
+     Ok(())
+diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
+index 562bc8db174232a390ee6d63c18c9bb57857f61f..e8e93214f9ca59b72891367186a74edcac915b5d 100644
+--- a/crates/metal2vulkan/src/pipeline/link/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
+@@ -1246,6 +1246,42 @@ fn a_second_plane_class_is_set_two_s_array() {
+     );
+ }
+ 
++#[test]
++fn the_alpha_shadow_budget_includes_compute_buffer_bindings() {
++    use crate::device::profile::KERNEL_BUFFER_BINDINGS;
++    use crate::device::requirements::VkLimit;
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    desc.features
++        .insert(crate::device::requirements::VkFeature::PipelineRobustness);
++    desc.limits.robust_buffer_access2 = true;
++    desc.limits.robust_buffer_access_update_after_bind = true;
++    desc.limits.max_per_stage_descriptor_storage_buffers = KERNEL_BUFFER_BINDINGS;
++    desc.limits
++        .max_per_stage_descriptor_update_after_bind_storage_buffers = KERNEL_BUFFER_BINDINGS;
++    desc.limits.max_descriptor_set_storage_buffers = KERNEL_BUFFER_BINDINGS;
++    desc.limits
++        .max_descriptor_set_update_after_bind_storage_buffers = KERNEL_BUFFER_BINDINGS;
++    desc.limits.max_per_stage_resources = KERNEL_BUFFER_BINDINGS;
++    desc.limits.max_storage_buffer_range = u32::MAX;
++    let needed = SECOND_PLANE_SAMPLED_IMAGES
++        + IDENTITY_TEXTURES
++        + IDENTITY_STORAGE_IMAGES
++        + KERNEL_BUFFER_BINDINGS;
++    for limit in [needed - 1, needed] {
++        desc.limits.max_per_stage_update_after_bind_resources = limit;
++        let device = crate::device::Device::from_queries(desc.clone()).expect("device");
++        let p = device.profile();
++        assert!(p.binds_kernel_buffers());
++        assert!(p.second_planes());
++        let missed = Capability::Limit {
++            limit: VkLimit::MaxPerStageUpdateAfterBindResources,
++            required: u64::from(needed),
++            available: u64::from(limit),
++        };
++        assert_eq!(p.alpha_shadow_limit(), (limit < needed).then_some(missed));
++    }
++}
++
+ // ---- Stage-interface locations ----
+ 
+ /// A stage artifact of `io` whose module declares exactly its variables.
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
+index 484a82d2ea00e964b619bb7758c33682fc7ecc19..096a61a3866f22de37e766679258ddde8a7dad1d 100644
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -551,16 +551,12 @@ fn a_fetched_extended_unorm_attachment_is_decoded() {
+     }
+ }
+ 
+-/// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
+-/// (`exf_fetch_blend`'s `float4`, read whole into its blend) is refused at color 0 on every
+-/// committed profile without the attachment feedback loop, as needing it
+-/// (`VkFeature::AttachmentFeedbackLoopLayout`): its alpha plane is read only in that loop
+-/// ([`a_fetched_two_plane_attachment_reads_its_alpha_plane`]). A read of a format held raw, each
++/// A profile without either the attachment feedback loop or enough descriptors to bind the
++/// alpha plane's shadow refuses the two-plane read at color 0. A read of a format held raw, each
+ /// `_sRGB` twin of Apple's extended-range
+ /// formats (`exf_fetch_blend`'s, and `exf_fetch_three`'s `float4` and `half4` of the
+ /// `RGB10A8_2P_XR10_sRGB` twin among two such attachments), is refused `NotImplemented(Format)`
+-/// naming `FormatCause::ExtendedRangeRead`. The guest's whole pipeline of the alpha read is
+-/// refused as needing the loop on `moltenvk-m3`.
++/// naming `FormatCause::ExtendedRangeRead`.
+ #[test]
+ fn a_fetched_extended_range_attachment_is_refused() {
+     use crate::error::{Attachment, Cause, FormatCause};
+@@ -603,7 +599,7 @@ fn a_fetched_extended_range_attachment_is_refused() {
+     ];
+     let mut checked = 0;
+     for (stem, p) in committed_profiles().expect("profiles") {
+-        if !looped(&p) {
++        if !looped(&p) && !p.alpha_plane_shadows() {
+             let colors = fetched_colors(PixelFormat::RGB10A82PXR10);
+             let r = compile_with(&blend, "exf_fetch_blend", &p, &fetch_inputs(&colors, &p));
+             needs_loop(r, &format!("{stem}: RGB10A82PXR10"));
+@@ -621,42 +617,14 @@ fn a_fetched_extended_range_attachment_is_refused() {
+         refused(r, FormatCause::ExtendedRangeRead, &format!("{stem}: three"));
+     }
+     assert!(checked > 0, "no committed profile");
+-    let Some(io) = fixture("stage_io") else {
+-        return;
+-    };
+-    let stem = "moltenvk-m3";
+-    let dev = committed_device(stem);
+-    let mut d = RenderPipelineDescriptor::new(StageSource::Function(library_function(
+-        &io,
+-        "stage_io_vertex_position",
+-    )));
+-    d.fragment = Some(StageSource::Function(library_function(
+-        &blend,
+-        "exf_fetch_blend",
+-    )));
+-    for (i, c) in fetched_colors(PixelFormat::RGB10A82PXR10)
+-        .into_iter()
+-        .enumerate()
+-    {
+-        d.color_attachments[i] = c;
+-    }
+-    d.depth_format = Some(PixelFormat::Depth32FloatStencil8);
+-    d.stencil_format = Some(PixelFormat::Depth32FloatStencil8);
+-    match dev.compile_render_pipeline(&d, &Budget::standard()) {
+-        Err(Error::Unsupported(u)) => {
+-            let loop_ = Capability::Feature(VkFeature::AttachmentFeedbackLoopLayout);
+-            assert_eq!(u.needs, Needs::AnyOf(vec![vec![loop_]]), "{stem}: {u:?}");
+-        }
+-        other => panic!("{stem}: the guest's pipeline: {:?}", other.map(|_| ())),
+-    }
+ }
+ 
+ /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
+-/// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
+-/// with the attachment feedback loop: the function pushes the attachment's set-2 element
++/// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds with the attachment feedback
++/// loop or room for its shadow: the function pushes the attachment's set-2 element
+ /// (`PushField::FetchedPlane`) beside its colour plane's (`PushField::FetchedColor`), reads its
+-/// alpha there, and records `PrecisionNote::ExtendedRangeFetch`. The guest's whole pipeline of it
+-/// links on `lavapipe`.
++/// alpha there, and records `PrecisionNote::ExtendedRangeFetch`. The linked descriptor range
++/// covers the extra indices only when the alpha plane is read through its shadow.
+ #[test]
+ fn a_fetched_two_plane_attachment_reads_its_alpha_plane() {
+     use crate::pipeline::sym::PushField;
+@@ -665,10 +633,11 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane() {
+     };
+     let pf = PixelFormat::RGB10A82PXR10;
+     let mut checked = 0;
++    let mut checked_copy = 0;
+     for (stem, p) in committed_profiles().expect("profiles") {
+         let looped =
+             (p.fields().enabled.features).contains(&VkFeature::AttachmentFeedbackLoopLayout);
+-        if !looped {
++        if !looped && !p.alpha_plane_shadows() {
+             continue;
+         }
+         let colors = fetched_colors(pf);
+@@ -689,12 +658,16 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane() {
+             a.precision
+         );
+         checked += 1;
++        checked_copy += usize::from(!looped);
+     }
+     assert!(checked > 0, "no committed profile with the feedback loop");
++    assert!(
++        checked_copy > 0,
++        "no committed profile for the alpha shadow"
++    );
+     let Some(io) = fixture("stage_io") else {
+         return;
+     };
+-    let dev = committed_device("lavapipe");
+     let mut d = RenderPipelineDescriptor::new(StageSource::Function(library_function(
+         &io,
+         "stage_io_vertex_position",
+@@ -708,8 +681,26 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane() {
+     }
+     d.depth_format = Some(PixelFormat::Depth32FloatStencil8);
+     d.stencil_format = Some(PixelFormat::Depth32FloatStencil8);
+-    let made = dev.compile_render_pipeline(&d, &Budget::standard());
+-    assert!(made.is_ok(), "lavapipe: {:?}", made.map(|_| ()));
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    let ext = VkFeature::AttachmentFeedbackLoopLayout;
++    for (looped, expected) in [(true, 65_536), (false, 131_072)] {
++        assert_eq!(desc.features.contains(&ext), looped);
++        let device = Device::from_queries(desc.clone()).expect("device");
++        let pipeline = device
++            .compile_render_pipeline(&d, &Budget::standard())
++            .expect("XR fetch pipeline");
++        let planes = pipeline
++            .layout
++            .sets
++            .iter()
++            .find(|s| s.set == crate::pipeline::SECOND_PLANE_SET)
++            .unwrap();
++        assert_eq!(
++            planes.bindings[0].count, expected,
++            "feedback loop: {looped}"
++        );
++        desc.features.remove(&ext);
++    }
+ }
+ 
+ /// `moltenvk-m3` with `features` removed from its description.
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 67226f4f1b3aed2a8ada635bec73758220386446..9f8bb956d6a6374fc595db3250f95219c4c32a44 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -6541,6 +6541,7 @@ method	metal2vulkan::device::DeviceDescription::query	pub unsafe fn query(instan
+ method	metal2vulkan::device::DeviceDescription::recommended_enables	pub fn recommended_enables(&self) -> EnableSet
+ method	metal2vulkan::device::DeviceDescription::required_enables	pub fn required_enables(&self, requirements: &Requirements) -> Result<EnableSet, Capability>
+ method	metal2vulkan::device::DeviceDescription::with_enabled	pub fn with_enabled(mut self, enabled: &EnableSet) -> Result<DeviceDescription, Error>
++method	metal2vulkan::device::DeviceProfile::alpha_plane_shadows	pub fn alpha_plane_shadows(&self) -> bool
+ method	metal2vulkan::device::DeviceProfile::binds_kernel_buffers	pub fn binds_kernel_buffers(&self) -> bool
+ method	metal2vulkan::device::DeviceProfile::buffer_base_alignment	pub fn buffer_base_alignment(&self) -> u64
+ method	metal2vulkan::device::DeviceProfile::check	pub fn check(&self, req: &Requirements) -> Result<(), Capability>
