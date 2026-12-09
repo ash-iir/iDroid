@@ -657,16 +657,27 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
-  constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
-    if (!assumed()) return d::EPERM_;
+  // Two spellings of "none": 0xffffffff (what settid_with_pid's revert passes here) and
+  // XNU's KAUTH_UID_NONE / KAUTH_GID_NONE, (~0 - 100) = 0xffffff9b, which is what libc's
+  // pthread_setugid_np(KAUTH_UID_NONE, KAUTH_GID_NONE) sends to go back to the process's
+  // credential. Only the first was recognised, so the revert was taken as "assume uid
+  // 0xffffff9b while already assuming one" -> EPERM, and libc aborted the caller
+  // ("pthread_setugid_np failed to restore root privs from 33/33; error 1"):
+  // MobileInstallationHelperService died on every install-related request.
+  constexpr uint32_t kNone = 0xffffffffu, kKauthNone = 0xffffff9bu;
+  auto none = [&](uint32_t v) { return v == kNone || v == kKauthNone; };
+  if (uid == kKauthNone || (uid == kNone && gid == kNone)) {  // back to the process's
+    // XNU answers EPERM when the thread assumes nothing. Going back to what one already is
+    // changes nothing, and the only callers (libc's restore paths) abort the whole process
+    // on any failure, so it is answered as done; a non-root process still gets EPERM.
+    if (!assumed()) return self().cred.euid == 0 ? 0 : d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
   if (assumed() || self().cred.euid != 0) return d::EPERM_;  // no nesting; superuser only
   t_cred = self().cred;
-  if (uid != kNone) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kNone) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  if (!none(uid)) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
+  if (!none(gid)) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
   t_assumed_by = self().pid;
   return 0;
 }
