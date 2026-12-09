@@ -29,6 +29,41 @@ final class GuestFiles {
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
         if (copy(c, "assets/daemons/", new File(root, "usr/libexec")) > 0) daemonJobs(c, root);
+        ensureDictationDisabled(root);
+    }
+
+    /**
+     * Existing roots prepared before tools/fwprep/data.go disabled keyboard dictation lack this
+     * managed preference, causing Spotlight to spin a CPU core polling absent assistantd.
+     */
+    private static void ensureDictationDisabled(File root) {
+        File prefs = new File(root, "private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist");
+        if (prefs.exists()) return;
+        File dir = prefs.getParentFile();
+        if (dir != null) dir.mkdirs();
+        String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                + "<plist version=\"1.0\">\n"
+                + "<dict>\n"
+                + "\t<key>DictationLanguagesEnabled</key>\n"
+                + "\t<dict>\n"
+                + "\t\t<key>en_US</key>\n"
+                + "\t\t<false/>\n"
+                + "\t</dict>\n"
+                + "</dict>\n"
+                + "</plist>\n";
+        File fresh = new File(prefs.getPath() + ".new");
+        try (OutputStream out = new FileOutputStream(fresh)) {
+            out.write(xml.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write dictation preference", e);
+            return;
+        }
+        if (!fresh.renameTo(prefs)) {
+            fresh.delete();
+            Log.w(TAG, "cannot place dictation preference");
+        }
     }
 
     // fwprep owns the job cache, which a firmware install replaces.
