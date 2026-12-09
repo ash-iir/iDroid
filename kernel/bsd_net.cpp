@@ -351,6 +351,29 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       else *out = n == B_bind ? host(bind(fd, addr.ptr(), addr.len)) : connect_socket(fd, addr);
       return true;
     }
+    case B_listen:
+      *out = host(listen(fd, static_cast<int>(a[1])));
+      return true;
+    case B_accept: case B_accept_nocancel: {
+      uint64_t dst = a[1], len = a[2];
+      if (dst && (!len || !vm::range_in_guest(len, sizeof(uint32_t)) ||
+                  !vm::range_in_guest(dst, std::min(*gp<uint32_t>(len), 28u)))) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      int fl = fcntl(fd, F_GETFL);
+      int flags = (fl >= 0 && (fl & O_NONBLOCK)) ? SOCK_NONBLOCK : 0;
+      Address addr;
+      int cfd = accept4(fd, dst ? addr.ptr() : nullptr, dst ? &addr.len : nullptr, flags);
+      if (cfd >= 0 && dst) {
+        memobj::prepare_write(len, sizeof(uint32_t));
+        uint32_t cap = *gp<uint32_t>(len);
+        if (cap) memobj::prepare_write(dst, std::min(cap, static_cast<uint32_t>(addr.len)));
+        addr.write(gp<void>(dst), gp<uint32_t>(len));
+      }
+      *out = host(cfd);
+      return true;
+    }
     case B_getsockname: case B_getpeername: case B_recvfrom: case B_recvfrom_nocancel: {
       bool recv = n == B_recvfrom || n == B_recvfrom_nocancel;
       uint64_t dst = a[recv ? 4 : 1], len = a[recv ? 5 : 2];
