@@ -60,15 +60,16 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
-# The app installer's daemon (scripts/build-installer.sh), put into the root at every boot
-# with its launchd job (GuestFiles; the job needs libfwprep.so, below).
-if [ -f build/guest-installer/idroid-installd ]; then
-  mkdir -p "$O/assets/installer"
-  cp build/guest-installer/idroid-installd "$O/assets/installer/"
-  (cd "$O" && zip -q -r base.apk assets/installer)
-else
-  echo "build-apk.sh: no build/guest-installer: IPA files cannot be installed"
-fi
+# GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
+mkdir -p "$O/assets/daemons"
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+  if [ -f "$daemon" ]; then
+    cp "$daemon" "$O/assets/daemons/"
+  else
+    echo "build-apk.sh: no $daemon"
+  fi
+done
+(cd "$O" && zip -q -r base.apk assets/daemons)
 "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
 KS=build/debug.keystore
