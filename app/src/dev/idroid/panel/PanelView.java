@@ -63,6 +63,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
+    // The panel's rectangle again, for the touches (main thread): read without the lock, which
+    // a frame's copy and draw hold for milliseconds (onFrame), so a touch never waits on one.
+    private volatile float screenLeft, screenTop, screenWidth = 1, screenHeight = 1;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
@@ -72,7 +75,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private final BootAnimation animation = new BootAnimation();
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
-    private long splashStart;          // guarded by lock; when the animation began, 0 while it is not shown
+    // Written under lock; volatile so a touch can see without the lock that there is none.
+    private volatile long splashStart; // when the animation began, 0 while it is not shown
     private long splashFade;           // guarded by lock; when it began to fade into the picture, or 0
     private boolean ticking;           // main thread: a frame callback is pending
     private final Choreographer.FrameCallback tick = nanos -> {
@@ -139,6 +143,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
         }
+        screenLeft = left;
+        screenTop = top;
+        screenWidth = w > 0 ? w : 1;
+        screenHeight = h > 0 ? h : 1;
         placeLayer();
     }
 
@@ -274,6 +282,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
         }
+        // A picture of the panel link's is one the GPU's host does not show (a surface the CPU
+        // drew): the layer over it, holding the host's last, steps aside until the host's next.
+        DisplayLink.uncover();
         if (resized) layoutScreen(getWidth(), getHeight());
         draw();
     }
@@ -286,31 +297,42 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
-     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
-     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * iOS draws `hz` times a second at most. This window asks for the fastest mode of the
+     * screen (of those as large as the one it is in), whatever `hz` is: touches reach iOS once
+     * a refresh, and a picture waits for the next refresh to show, so a 120 Hz screen halves
+     * both even for 60 pictures a second (each then stands two refreshes, evenly). The layer of
+     * the GPU's pictures says the same rate, so SurfaceFlinger does not take the screen down to
+     * iOS's. What the system gives is its to say.
      */
     @Override
     public void onRefreshRate(int hz) {
-        DisplayLink.frameRate(hz);
         post(() -> {
             Display display = getDisplay();
-            if (display == null || !(getContext() instanceof Activity)) return;
+            if (display == null || !(getContext() instanceof Activity)) {
+                DisplayLink.frameRate(hz);
+                return;
+            }
             Display.Mode now = display.getMode(), best = null;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
-                if (best == null || (enough && !bestEnough)
-                        || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
-                                                            : m.getRefreshRate() > best.getRefreshRate())))
-                    best = m;
+                if (best == null || m.getRefreshRate() > best.getRefreshRate()) best = m;
             }
+            DisplayLink.frameRate(best != null ? Math.max(hz, best.getRefreshRate()) : hz);
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
+            if (android.os.Build.VERSION.SDK_INT >= 35) {
+                // Not lowered for the battery's sake while iOS is on the screen (Android 15).
+                try {
+                    Window.class.getMethod("setFrameRatePowerSavingsBalanced", boolean.class).invoke(window, false);
+                } catch (Throwable ignored) {
+                    // a system without it
+                }
+            }
             WindowManager.LayoutParams attrs = window.getAttributes();
             if (attrs.preferredDisplayModeId == best.getModeId()) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = best.getRefreshRate();
             window.setAttributes(attrs);
         });
     }
@@ -371,11 +393,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void send(long nanos, int finger, int phase, float px, float py) {
-        float x, y;
-        synchronized (lock) {
-            x = (px - screen.left) / screen.width();
-            y = (py - screen.top) / screen.height();
-        }
+        float x = (px - screenLeft) / screenWidth, y = (py - screenTop) / screenHeight;
         link.touch(nanos, finger, phase, Math.max(0f, Math.min(1f, x)), Math.max(0f, Math.min(1f, y)));
     }
 
@@ -417,10 +435,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** The finger moved: as far from the panel's left edge as it is from the edge it came in at. */
     void backMove(float touchX, float touchY) {
         if (!backHeld() || backEnding) return;
-        float x;
-        synchronized (lock) {
-            x = (touchX - screen.left) / screen.width();
-        }
+        float x = (touchX - screenLeft) / screenWidth;
         backX = Math.max(0f, Math.min(1f, x));
         backY = panelY(touchY);
         link.touch(0, backFinger, PanelLink.MOVE, backX, backY);
@@ -466,22 +481,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private float panelY(float py) {
-        synchronized (lock) {
-            return Math.max(0f, Math.min(1f, (py - screen.top) / screen.height()));
-        }
+        return Math.max(0f, Math.min(1f, (py - screenTop) / screenHeight));
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (link == null) return false;
         int action = e.getActionMasked();
-        synchronized (lock) {
-            if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
-                if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
-                    splashFade = SystemClock.uptimeMillis();  // iOS is up: one cuts the story short
-                    post(this::keepMoving);
+        // A finger's moves as the digitizer gives them, not gathered up for the next refresh:
+        // nothing here draws, each goes straight to iOS (with its own time), a refresh sooner.
+        if (action == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
+        if (splashStart != 0) {  // (read without the lock first: the common case is none)
+            synchronized (lock) {
+                if (splashStart != 0) {  // the animation covers the panel: iOS gets no touch it cannot show
+                    if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
+                        splashFade = SystemClock.uptimeMillis();  // iOS is up: one cuts the story short
+                        post(this::keepMoving);
+                    }
+                    return true;
                 }
-                return true;
             }
         }
         // A dark panel (a phone left with its lock screen): the touch that finds it so is the
