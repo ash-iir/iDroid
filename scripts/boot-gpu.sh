@@ -49,10 +49,12 @@ GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_P
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.
+HREFRESH=
 if [ -n "$GPU" ]; then
     R=${REFRESH:-$(adb shell dumpsys display 2>/dev/null | grep -a -o 'supportedRefreshRates \[[^]]*' | head -1 |
         tr -c '0-9.\n' ' ' | tr ' ' '\n' | sort -n | tail -1 | cut -d. -f1)}
-    [ -n "$R" ] && [ "$R" -gt 60 ] && GPU="$GPU --refresh $R"
+    # The host's device display at the same rate (its Android window names 60 otherwise).
+    [ -n "$R" ] && [ "$R" -gt 60 ] && GPU="$GPU --refresh $R" && HREFRESH="--refresh $R"
 fi
 # The panel's pictures as the GPU's own buffers (kernel/display_link.h), where the app is
 # installed: its package carries the relay this user runs as the app's, found at each start of
@@ -75,7 +77,7 @@ if [ -n "$GPU" ]; then
     for f in reims-graphics Info.plist wire-version-3 _CodeSignature/CodeResources; do
         adb push -q "$GPU_OUT/bundle/reims-graphics.bundle/$f" "$B/$f"
     done
-    adb shell "cd $M && rm -f host.log && (${HOST_ENV:-} HOME=$M TMPDIR=$M/tmp setsid bin/gpu-host ${HOST_FLAGS--v} $DLINK $SOCKET > host.log 2>&1 < /dev/null & echo \$! > host.pid); \
+    adb shell "cd $M && rm -f host.log && (${HOST_ENV:-} HOME=$M TMPDIR=$M/tmp setsid bin/gpu-host ${HOST_FLAGS--v} $HREFRESH $DLINK $SOCKET > host.log 2>&1 < /dev/null & echo \$! > host.pid); \
       i=0; until grep -q 'listening on' host.log 2>/dev/null || [ \$i -ge 100 ]; do sleep 0.1; i=\$((i+1)); done; \
       grep -q 'listening on' host.log || { echo 'the host did not start'; cat host.log; exit 1; }"
 fi
