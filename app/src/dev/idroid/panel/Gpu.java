@@ -31,7 +31,9 @@ final class Gpu {
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
     private static final String SOCKET = "@dev.idroid.panel.gpu";
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
-    static final String[] PROGRAMS = {"libgpuhost.so", "libreims_vgpu_compile.so", "libidroidrelay.so"};
+    /** The GPU's host, as the package carries it. */
+    static final String HOST = "libgpuhost.so";
+    static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
 
     private Gpu() { }
 
@@ -42,7 +44,7 @@ final class Gpu {
      */
     static List<String> start(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
-        File host = new File(libs, "libgpuhost.so");
+        File host = new File(libs, HOST);
         if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
@@ -90,7 +92,7 @@ final class Gpu {
      * has taken the device. A few seconds; not on the main thread.
      */
     static Probe probe(Context c) {
-        File host = new File(c.getApplicationInfo().nativeLibraryDir, "libgpuhost.so");
+        File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File dir = new File(Kernel.home(c), "gpu"), log = new File(Kernel.home(c), "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
