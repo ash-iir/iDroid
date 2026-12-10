@@ -126,8 +126,14 @@ the app's network access:
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
 - QUIC is not available: a UDP `connectx` to port 443 returns `ENETUNREACH` in every
-  process, so HTTP/3 falls back to TCP. QUIC path migration requires NECP flow
-  registrations not yet implemented in `ikernel`.
+  process. QUIC path migration requires NECP flow registrations not yet implemented in
+  `ikernel`. A failed QUIC connection does not always fall back to TCP: once a host has
+  sent `Alt-Svc: h3`, CFNetwork keeps it and later requests to that host try QUIC alone and
+  fail with `-1009` ("offline") although the path is satisfied (geod's Maps hosts, the App
+  Store's media API). So fwprep turns QUIC off in `Network.framework`'s settings
+  (`enable_quic` false in `/private/var/preferences/com.apple.networkd.plist`,
+  `tools/fwprep/network.go`), keeping networkd's other settings; the app runs `fwprep job`
+  again before a boot when networkd has written that file since.
 
 ## Location
 

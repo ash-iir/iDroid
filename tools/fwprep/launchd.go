@@ -542,10 +542,15 @@ func jobCmd(args []string) error {
 	// A root prepared by an older fwprep: the job cache made again from the firmware's where
 	// the prune's lists changed (launchdPruneVersion), and disabled.plist brought in line, so
 	// that daemons this one turns back on (launchdReenabledLabels) run on that root too.
+	// Also Network.framework's settings (ensureNetworkSettings: no QUIC), which networkd
+	// may write again while iOS runs.
 	if err := pruneLaunchdCache(*root); err != nil {
 		return err
 	}
 	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	if err := ensureNetworkSettings(*root); err != nil {
 		return err
 	}
 	dir := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
