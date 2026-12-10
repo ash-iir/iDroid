@@ -13,6 +13,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "sensors.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -221,6 +222,35 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kLocationName[] = "net.idroid.location";  // (sysctlbyname only)
+
+// net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
+// read only. The value: u32 count of fixes, u32 0, i64 age in ms, then sensors::Fix.
+// ENOENT before the first fix.
+Sys location_value(const uint64_t* a) {
+  struct __attribute__((packed)) Value {
+    uint32_t generation, zero;
+    int64_t age_ms;
+    sensors::Fix fix;
+  } v{};
+  if (a[4]) return Sys::fail(d::EPERM_);
+  uint32_t generation;
+  int64_t age_ms;
+  if (!sensors::location(&v.fix, &generation, &age_ms)) return Sys::fail(d::ENOENT_);
+  v.generation = generation;
+  v.age_ms = age_ms;
+  if (!vm::range_in_guest(a[3], sizeof(uint64_t))) return Sys::fail(d::EFAULT_);
+  uint64_t* len = reinterpret_cast<uint64_t*>(a[3]);
+  if (!a[2]) {
+    *len = sizeof v;
+    return Sys::ok();
+  }
+  if (*len < sizeof v) return Sys::fail(d::ENOMEM_);
+  if (!vm::range_in_guest(a[2], sizeof v)) return Sys::fail(d::EFAULT_);
+  memcpy(reinterpret_cast<void*>(a[2]), &v, sizeof v);
+  *len = sizeof v;
+  return Sys::ok();
+}
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -385,6 +415,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
