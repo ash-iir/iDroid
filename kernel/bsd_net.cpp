@@ -255,7 +255,9 @@ Sys listen_socket(int fd, int backlog) {
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
-  return host(listen(fd, backlog));
+  Sys res = host(listen(fd, backlog));
+  if (!res.err) kevent::socket_listening(fd);
+  return res;
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -274,6 +276,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     return Sys::fail(d::err(ECONNABORTED));
   }
   set_inert_ctl(conn, false);
+  kevent::socket_connecting(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
@@ -818,24 +821,63 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
-  if (a[1] == 9) {  // COPY_INTERFACE
+  if (a[1] == 9) {  // COPY_INTERFACE (XNU bsd/net/necp.h struct necp_interface_details, 108 bytes)
     struct Interface {
       char name[16];
       uint32_t index, generation, type, delegate, flags, mtu;
+      uint8_t ipv4_signature[20];
+      uint8_t ipv4_signature_len;
+      uint8_t ipv6_signature[20];
+      uint8_t ipv6_signature_len;
+      uint16_t pad0;
+      uint32_t ipv4_netmask;
+      uint32_t ipv4_broadcast;
+      uint32_t tso_max_segment_size_v4;
+      uint32_t tso_max_segment_size_v6;
+      uint32_t hwcsum_flags;
+      uint8_t radio_type;
+      uint8_t radio_channel;
+      uint8_t l4s_mode;
+      uint8_t pad1;
     };
-    if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
+    static_assert(sizeof(Interface) == 108);
+    if (a[3] != 4 || size < 40) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
     // en0 is a Wi-Fi network (functional type IFRTYPE_FUNCTIONAL_WIFI_INFRA, 3), whatever
     // Android's network is: an iPhone's one infrastructure interface, never expensive or
     // constrained, so no app holds back or asks for cellular data it cannot have (no
-    // CommCenter here). Flags: NECP_INTERFACE_FLAG_HAS_DNS | NECP_INTERFACE_FLAG_IPV4_ROUTABLE.
-    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
-    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
-    else return Sys::fail(d::ENOENT_);
+    // CommCenter here). Flags: SUPPORTS_MULTICAST | HAS_DNS [| HAS_NETMASK | HAS_BROADCAST | IPV4_ROUTABLE].
+    if (req_index == kInterfaceIndex) {
+      memcpy(iface.name, "en0", 4);
+      iface.index = kInterfaceIndex;
+      iface.generation = 1;
+      iface.type = 3;
+      iface.mtu = 1500;
+      iface.flags = 0x0200u | 0x0400u;  // SUPPORTS_MULTICAST | HAS_DNS
+      uint32_t ip = 0;
+      if (online()) {
+        iface.flags |= 0x1000u;  // IPV4_ROUTABLE
+        if (probe_host_ipv4(&ip) && ip != 0) {
+          uint32_t mask = htonl(0xffffff00u);
+          iface.flags |= 0x0080u | 0x0100u;  // HAS_NETMASK | HAS_BROADCAST
+          iface.ipv4_netmask = mask;
+          iface.ipv4_broadcast = ip | ~mask;
+        }
+      }
+    } else if (req_index == 1) {
+      memcpy(iface.name, "lo0", 4);
+      iface.index = 1;
+      iface.generation = 1;
+      iface.type = 1;
+      iface.flags = 0x0200u;  // SUPPORTS_MULTICAST
+      iface.mtu = 16384;
+    } else {
+      return Sys::fail(d::ENOENT_);
+    }
     memset(buf, 0, size);
-    memcpy(buf, &iface, sizeof iface);
+    memcpy(buf, &iface, std::min(size, sizeof iface));
     return Sys::ok();
   }
   if (a[3] != 16) return Sys::fail(d::EINVAL_);
@@ -850,7 +892,8 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       if (a[1] != 4) necp_drain();  // the update the descriptor woke for is taken
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length:
-      // FLAGS (SATISFIED | HAS_IPV4 while online), POLICY_RESULT (PASS), INTERFACE_INDEX,
+      // FLAGS (SATISFIED | HAS_IPV4 | ALLOW_QOS_MARKING | IS_GLOBAL_INTERNET while online),
+      // POLICY_RESULT (PASS), INTERFACE_INDEX,
       // EFFECTIVE_MTU and, while online, INTERFACE (generation, index) as XNU writes for the
       // interface a path goes over: Network.framework's path lists its interfaces from it
       // (nw_path_uses_interface_type, an interface type of Wi-Fi), where without it a
@@ -858,7 +901,7 @@ Sys necp_action(const uint64_t* a) {
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       struct __attribute__((packed)) InterfaceField { uint8_t type; uint32_t length, generation, index; };
       const bool up = online();
-      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      Field result[] = {{7, 4, up ? 0x101024u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       InterfaceField iface = {8, 8, 1, kInterfaceIndex};
       const size_t total = sizeof result + (up ? sizeof iface : 0);
       if (size < total) return Sys::fail(d::ERANGE_);
@@ -1112,11 +1155,66 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
       return true;
     }
     case 0xc02069b5u:    // SIOCSQOSMARKINGENABLED
-    case 0xc02069cdu: {  // SIOCSIFCONSTRAINED
+    case 0xc02069cdu:    // SIOCSIFCONSTRAINED
+    case 0xc0206950u:    // SIOCPROTOATTACH
+    case 0xc0206926u:    // SIOCAUTOADDR
+    case 0xc0206928u: {  // SIOCARPIPLL
       if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
       char ifn[17] = {};
       memcpy(ifn, gp<void>(arg), 16);
       if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc0186955u: {  // SIOCSDEFIFACE_IN6_64 (struct in6_ndifreq_64, 24 bytes)
+      if (!arg || !vm::range_in_guest(arg, 24)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc080696eu:    // SIOCPROTOATTACH_IN6_64 (struct in6_aliasreq_64, 128 bytes)
+    case 0xc0806982u: {  // SIOCLL_START_64 (struct in6_aliasreq_64, 128 bytes)
+      if (!arg || !vm::range_in_guest(arg, 128)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc020698au: {  // SIOCGIFLINKQUALITYMETRIC (int32_t ifr_link_quality_metric)
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      int32_t lqm = (!strcmp(ifn, "lo0") || info.up) ? 100 : -2;  // IFNET_LQM_THRESH_GOOD / OFF
+      memobj::prepare_write(arg + 16, sizeof lqm);
+      memcpy(gp<uint8_t>(arg) + 16, &lqm, sizeof lqm);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc030694cu: {  // SIOCGIFINFO_IN6 (struct in6_ondireq, 48 bytes)
+      if (!arg || !vm::range_in_guest(arg, 48)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      struct DarwinIn6Ndi {
+        uint32_t linkmtu, maxmtu, basereachable, reachable, retrans, flags;
+        int32_t recalctm;
+        uint8_t chlim, receivedra, collision_count, pad;
+      } ndi{};
+      static_assert(sizeof(DarwinIn6Ndi) == 32);
+      uint32_t mtu = !strcmp(ifn, "lo0") ? 16384u : 1500u;
+      ndi.linkmtu = mtu;
+      ndi.maxmtu = mtu;
+      ndi.basereachable = 30000u;
+      ndi.reachable = 30000u;
+      ndi.retrans = 1000u;
+      ndi.flags = 1u;  // ND6_IFF_PERFORMNUD
+      ndi.chlim = 64;
+      memobj::prepare_write(arg + 16, sizeof ndi);
+      memcpy(gp<uint8_t>(arg) + 16, &ndi, sizeof ndi);
       *out = Sys::ok();
       return true;
     }
@@ -1299,6 +1397,8 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!out->err) {
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
+        kevent::socket_connecting(pair[0]);
+        kevent::socket_connecting(pair[1]);
         memcpy(gp<void>(a[3]), pair, sizeof pair);
       }
       return true;

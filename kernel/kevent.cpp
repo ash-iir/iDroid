@@ -566,8 +566,28 @@ void kick_timers() {
 void epoll_arm(int i) {
   Knote& k = g_knotes[i];
   if (k.in_epoll || !epoll_events(k)) return;
+  int fd = static_cast<int>(k.kev.ident);
+  if (k.kev.filter == EVFILT_SOCK) {
+    if (!is_sock_connecting(fd)) return;
+  } else if (!is_sock_connecting(fd)) {
+    // Unconnected, non-listening SOCK_STREAM sockets sit in TCP_CLOSE where Linux
+    // tcp_poll() returns EPOLLHUP immediately; defer epoll registration until connect()
+    // or listen() so EVFILT_READ/EVFILT_WRITE do not race with EV_EOF before SYN.
+    int type = 0;
+    socklen_t len = sizeof type;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM) {
+      int listening = 0;
+      len = sizeof listening;
+      if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) != 0 || !listening) {
+        sockaddr_storage ss{};
+        len = sizeof ss;
+        if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return;
+        set_sock_connecting(fd, true);
+      }
+    }
+  }
   k.in_epoll = true;
-  update_epoll(static_cast<int>(k.kev.ident));
+  update_epoll(fd);
 }
 
 void timer_set(Knote& k) {
@@ -695,11 +715,11 @@ int apply(int kq, const Kev& c) {
       case EVFILT_READ:
       case EVFILT_WRITE:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
-        epoll_arm(i);
+        if (k.enabled) epoll_arm(i);
         break;
       case EVFILT_SOCK:
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
-        if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
+        if (k.enabled && is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -1312,7 +1332,19 @@ void socket_connecting(int fd) {
   set_sock_connecting(fd, true);
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
-    if (k.used && !k.dying && k.kev.ident == uint64_t(fd) && k.kev.filter == EVFILT_SOCK) epoll_arm(i);
+    if (k.used && !k.dying && k.enabled && k.kev.ident == uint64_t(fd) &&
+        (k.kev.filter == EVFILT_SOCK || k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE))
+      epoll_arm(i);
+  }
+}
+
+void socket_listening(int fd) {
+  KevHold h;
+  for (int i = 0; i < g_knote_end; ++i) {
+    auto& k = g_knotes[i];
+    if (k.used && !k.dying && k.enabled && k.kev.ident == uint64_t(fd) &&
+        (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE))
+      epoll_arm(i);
   }
 }
 

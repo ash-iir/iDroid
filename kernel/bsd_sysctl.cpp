@@ -447,14 +447,17 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   return Sys::ok();
 }
 
-// NET_RT_DUMP (op == 1) and NET_RT_DUMP2 (op == 7): Darwin arm64 routing table dump
-// (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes). Emits a default IPv4 route
-// via en0 (index 4) when online so SCNetworkReachability and configd see a default path.
-Sys net_rt_dump(int af, int op, uint64_t oldp, uint64_t oldlenp) {
+// NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
+// Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
+// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
+// configd see a default path.
+Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   std::vector<uint8_t> out;
-  if (info.active && info.ipv4_addr && (af == 0 || af == 2)) {
+  constexpr int32_t kRouteFlags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
+  const bool want_flags = (op != 2 && op != 10) || (kRouteFlags & flags_arg) != 0;
+  if (want_flags && info.active && info.ipv4_addr && (af == 0 || af == 2)) {
     const bool v2 = (op == 7);
     constexpr size_t kHdrLen = 92;
     constexpr size_t kMsgLen = kHdrLen + 48;  // DST + GATEWAY + NETMASK (3 x sockaddr_in)
@@ -466,7 +469,7 @@ Sys net_rt_dump(int af, int op, uint64_t oldp, uint64_t oldlenp) {
     m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
     uint16_t idx = 4;                     // en0
     memcpy(m + 4, &idx, 2);
-    int32_t flags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
+    int32_t flags = kRouteFlags;
     memcpy(m + 8, &flags, 4);
     int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
     memcpy(m + 12, &addrs, 4);
@@ -631,8 +634,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!e) {
     if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6))
       return net_rt_iflist(name[3], name[4], name[5], a[2], a[3]);
-    if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 1 || name[4] == 7))
-      return net_rt_dump(name[3], name[4], a[2], a[3]);
+    if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 1 || name[4] == 2 || name[4] == 7 || name[4] == 10))
+      return net_rt_dump(name[3], name[4], name[5], a[2], a[3]);
     if (n >= 5 && name[0] == 4 && name[1] == 18)
       return net_if_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
