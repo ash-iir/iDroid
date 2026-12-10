@@ -168,13 +168,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.prerelease }}
+        # GitHub's API answers with a server error now and then (HTTP 500 on POST /releases
+        # in run 48601295840, during a GitHub incident): try again, and upload to a release
+        # that a failed attempt may have made after all.
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/* --clobber
-          else
-            gh release create "$TAG" out/* --prerelease --target "$GITHUB_SHA" --title "$TAG ($NAME)" \
-              --notes "Fork test build of $GITHUB_REF_NAME at $GITHUB_SHA, signed with the fork's key. Not an upstream release."
-          fi
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" out/* --clobber && exit 0
+            else
+              gh release create "$TAG" out/* --prerelease --target "$GITHUB_SHA" --title "$TAG ($NAME)" \
+                --notes "Fork test build of $GITHUB_REF_NAME at $GITHUB_SHA, signed with the fork's key. Not an upstream release." \
+                && exit 0
+            fi
+            echo "::warning::pre-release attempt $attempt failed; trying again in $((attempt * 20)) s"
+            sleep $((attempt * 20))
+          done
+          exit 1
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
