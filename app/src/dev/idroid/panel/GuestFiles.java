@@ -99,12 +99,16 @@ final class GuestFiles {
             byte[] all = readAll(cache);
             String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
             // Network.framework's settings (QUIC off: fwprep's network.go), put in place by
-            // fwprep, which touches the stamp after; networkd can write its file again while
-            // iOS runs.
+            // fwprep, which touches the stamp after: networkd's own file, which networkd
+            // writes again while iOS runs, and the managed copy, which it does not. fwprep
+            // also puts networkd's settings run off, from the time it ran: again after
+            // six hours.
             File networkd = new File(root, "private/var/preferences/com.apple.networkd.plist");
+            File networkdManaged = new File(root, "private/var/Managed Preferences/mobile/com.apple.networkd.plist");
             File networkdStamp = new File(root, "private/var/preferences/.idroid-networkd");
             boolean networkSettings = !new File(root, "private/var").isDirectory() ||
-                    (networkdStamp.exists() &&
+                    (networkdStamp.exists() && networkdManaged.exists() &&
+                     System.currentTimeMillis() - networkdStamp.lastModified() < 6 * 3600 * 1000L &&
                      (!networkd.exists() || networkd.lastModified() <= networkdStamp.lastModified()));
             if (jobs.contains("dev.idroid.installd") &&
                     jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists() &&
