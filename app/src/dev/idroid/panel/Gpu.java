@@ -59,6 +59,10 @@ final class Gpu {
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+            // The device's display at the screen's fastest rate, as iOS's (options below): the
+            // library's Android window names 60 otherwise.
+            int hz = fastestRefresh(c);
+            if (hz > 60) Collections.addAll(cmd, "--refresh", String.valueOf(hz));
             Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
@@ -129,11 +133,18 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1");
         // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        int hz = fastestRefresh(c);
+        if (hz > 60) Collections.addAll(o, "--refresh", String.valueOf(hz));
         return o;
+    }
+
+    /** The default display's fastest refresh rate, rounded; 0 where it names none. */
+    private static int fastestRefresh(Context c) {
+        float fastest = 0;
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
+        return Math.round(fastest);
     }
 
     /** The bundle's files out of the package into `to`, where they differ. */
