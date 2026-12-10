@@ -131,9 +131,16 @@ the app's network access:
   sent `Alt-Svc: h3`, CFNetwork keeps it and later requests to that host try QUIC alone and
   fail with `-1009` ("offline") although the path is satisfied (geod's Maps hosts, the App
   Store's media API). So fwprep turns QUIC off in `Network.framework`'s settings
-  (`enable_quic` false in `/private/var/preferences/com.apple.networkd.plist`,
-  `tools/fwprep/network.go`), keeping networkd's other settings; the app runs `fwprep job`
-  again before a boot when networkd has written that file since.
+  (`enable_quic`/`enable_quic_migration` false, `disable_quic`/`disable_quic_race` true;
+  `tools/fwprep/network.go`) in two files libnetwork reads:
+  `/private/var/preferences/com.apple.networkd.plist` (keeping networkd's other settings)
+  and the managed copy `/Library/Managed Preferences/mobile/com.apple.networkd.plist`.
+  networkd's "remote settings" run rewrites the first file with Apple's defaults
+  (`enable_quic` true) a few seconds after launch; fwprep stamps that run
+  (`kNWSettingsKeyLastRun` in `com.apple.networkd.networknomicon.plist`) so networkd skips
+  it, and networkd never writes the managed copy. The app runs `fwprep job` again before a
+  boot when networkd's file changed since, the managed copy is missing, or the last run is
+  more than six hours old.
 
 ## Location
 
