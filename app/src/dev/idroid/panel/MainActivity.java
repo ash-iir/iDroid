@@ -33,6 +33,7 @@ public final class MainActivity extends Activity {
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         NetworkWatch.start(this);  // whether it is online, for iOS's network paths
+        LocationLink.ask(this);    // where it is, for iOS's Location Services (asked once)
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars (hidden, onWindowFocusChanged) and around
         // a camera cutout, as the phone's own panel goes around its.
@@ -156,10 +157,18 @@ public final class MainActivity extends Activity {
         link.start();
         sound = new AudioLink();
         sound.start();
+        LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == LocationLink.REQUEST) LocationLink.start(this);
     }
 
     @Override
     protected void onStop() {
+        LocationLink.stop(this);
         sound.stop();
         link.stop();
         homeReady.stop();
