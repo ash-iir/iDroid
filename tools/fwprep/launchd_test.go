@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/blacktop/go-plist"
 )
@@ -106,6 +107,96 @@ func TestDNSJob(t *testing.T) {
 		}
 		if installed && job["MachServices"].(map[string]any)[service] != true {
 			t.Fatal("bridge did not claim DNS-SD")
+		}
+	}
+}
+
+func TestLocationJob(t *testing.T) {
+	root := t.TempDir()
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	daemon := filepath.Join(root, "usr/libexec/idroid-location")
+	for _, file := range []string{cache, daemon} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(daemon, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		raw, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if job := read()[locationJobKey]; !reflect.DeepEqual(job, locationJob()) {
+		t.Fatalf("location job = %#v", job)
+	}
+	// Once there, the cache is left as it is.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(cache, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(cache)
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(cache); !after.ModTime().Equal(before.ModTime()) {
+		t.Error("the cache was written again")
+	}
+	// Without the daemon, no job.
+	if err := os.Remove(daemon); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureOwnJobs(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := read()[locationJobKey]; ok {
+		t.Fatal("the location job stayed without its daemon")
+	}
+}
+
+// The daemons turned back on are neither disabled by the prune nor in disabled.plist.
+func TestReenabledNotDisabled(t *testing.T) {
+	disabled := map[string]bool{}
+	for _, l := range launchdDisabledLabels {
+		disabled[l] = true
+	}
+	for _, l := range launchdReenabledLabels {
+		if disabled[l] {
+			t.Errorf("%s is both disabled and turned back on", l)
+		}
+	}
+	dir := t.TempDir()
+	if err := writePlist(filepath.Join(dir, "disabled.plist"), map[string]any{"com.apple.locationd": true,
+		"com.apple.appstored": true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []string{"com.apple.locationd", "com.apple.appstored"} {
+		if _, ok := got[l]; ok {
+			t.Errorf("%s is still in disabled.plist", l)
 		}
 	}
 }

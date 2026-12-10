@@ -99,7 +99,9 @@ final class GuestFiles {
             byte[] all = readAll(cache);
             String jobs = new String(all, java.nio.charset.StandardCharsets.ISO_8859_1);
             if (jobs.contains("dev.idroid.installd") &&
-                    jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists()) return;
+                    jobs.contains("dev.idroid.dns") == new File(root, "usr/libexec/idroid-dns").exists() &&
+                    jobs.contains("dev.idroid.location") == new File(root, "usr/libexec/idroid-location").exists())
+                return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");

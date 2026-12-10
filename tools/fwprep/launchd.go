@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -167,10 +167,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.ndoagent",
 	"com.apple.devicecheckd",
 	"com.apple.adid",
-	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
-	"com.apple.itunesstored",
 	"com.apple.bookassetd",
 	"com.apple.jetpackassetd",
 	"com.apple.watchlistd",
@@ -183,7 +179,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.frauddefensed",
 
 	// Location / Routine / Find My / Maps Push / Health.
-	"com.apple.locationd",
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.findmy.findmylocated",
@@ -261,7 +256,19 @@ var launchdDisabledLabels = []string{
 //   com.apple.assistantd: Siri's daemon. Without it the Spotlight app is told again and again
 //   that dictation's availability changed, and asks again each time: a processor kept busy
 //   for as long as iOS runs.
+//   com.apple.appstored, com.apple.itunesstored, com.apple.amsaccountsd,
+//   com.apple.amsengagementd: the App Store's and StoreKit's daemons. Without them the App
+//   Store app says it cannot connect whatever the network does. On demand only (the prune
+//   takes their RunAtLoad/KeepAlive/LaunchEvents away). Signing in to an Apple Account still
+//   needs akd, adid and fairplayd, which need the Secure Enclave and stay disabled.
+//   com.apple.locationd: Location Services, fed by idroid-location (guest/location) with the
+//   Android phone's fixes as a simulated location. On demand only.
 var launchdReenabledLabels = []string{
+	"com.apple.appstored",
+	"com.apple.itunesstored",
+	"com.apple.amsaccountsd",
+	"com.apple.amsengagementd",
+	"com.apple.locationd",
 	"com.apple.videocodecd",
 	"com.apple.nanoregistryd",
 	"com.apple.nanoregistrylaunchd",
@@ -428,6 +435,7 @@ func pruneLaunchdDoc(doc map[string]any) {
 // GuestFiles installs the bundled daemons in /usr/libexec before launchd starts.
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
+const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -437,6 +445,17 @@ func installerJob() map[string]any {
 		"UserName":         "root",
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
+		"ProcessType":      "Background",
+	}
+}
+
+func locationJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.location",
+		"ProgramArguments": []any{"/usr/libexec/idroid-location"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
 		"ProcessType":      "Background",
 	}
 }
@@ -482,6 +501,18 @@ func ensureOwnJobs(root string) error {
 		services[service] = true
 		changed = true
 	}
+	// The location daemon (guest/location), where the app has put it there: it runs from the
+	// start and is started again unless it ended by itself (an iOS without the interface it
+	// uses).
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	if err == nil {
+		job := locationJob()
+		changed = changed || !reflect.DeepEqual(lds[locationJobKey], job)
+		lds[locationJobKey] = job
+	} else if os.IsNotExist(err) && lds[locationJobKey] != nil {
+		delete(lds, locationJobKey)
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
@@ -508,5 +539,18 @@ func jobCmd(args []string) error {
 	if *root == "" || fl.NArg() != 0 {
 		usage()
 	}
-	return ensureOwnJobs(*root)
+	// A root prepared by an older fwprep: the job cache made again from the firmware's where
+	// the prune's lists changed (launchdPruneVersion), and disabled.plist brought in line, so
+	// that daemons this one turns back on (launchdReenabledLabels) run on that root too.
+	if err := pruneLaunchdCache(*root); err != nil {
+		return err
+	}
+	if err := ensureOwnJobs(*root); err != nil {
+		return err
+	}
+	dir := filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")
+	if _, err := os.Stat(filepath.Join(dir, "disabled.plist")); err != nil {
+		return nil // (no Data volume yet: `fwprep data` writes it)
+	}
+	return disableDaemons(dir)
 }
