@@ -16,6 +16,11 @@ on:
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Fork only: also publish the APK as this pre-release tag (e.g. op13-v0.3-1); empty for none'
+        required: false
+        default: ''
 
 concurrency:
   group: apk-${{ github.ref }}
@@ -27,6 +32,8 @@ permissions:
 jobs:
   build:
     runs-on: xcode-27
+    permissions:
+      contents: write   # fork: the optional pre-release of a workflow_dispatch
     timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
@@ -34,6 +41,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      # Fork: the fork has none of upstream's v* tags, and build-apk.sh names the version after the
+      # last one (git describe); without it the APK step fails on "build-apk.sh: no git tag".
+      - name: Upstream tags
+        run: git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 || git fetch --no-tags https://github.com/tiann/iDroid.git '+refs/tags/v*:refs/tags/v*'
 
       - name: Toolchains
         run: |
@@ -142,11 +154,27 @@ jobs:
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
+      # Fork: the account's artifact storage can be full; the pre-release below is the other way out.
       - uses: actions/upload-artifact@v7
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease != '' }}
         with:
           name: ${{ env.NAME }}
           path: out/
           if-no-files-found: error
+
+      - name: Pre-release (fork, workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.prerelease != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --prerelease --target "$GITHUB_SHA" --title "$TAG ($NAME)" \
+              --notes "Fork test build of $GITHUB_REF_NAME at $GITHUB_SHA, signed with the fork's key. Not an upstream release."
+          fi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
