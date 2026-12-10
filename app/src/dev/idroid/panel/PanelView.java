@@ -294,32 +294,45 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
-     * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
-     * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
+     * iOS draws `hz` times a second at most. This window asks for the fastest mode of the
+     * screen (of those as large as the one it is in), whatever `hz` is: touches reach iOS once
+     * a refresh, and a picture waits for the next refresh to show, so a 120 Hz screen halves
+     * both even for 60 pictures a second (each then stands two refreshes, evenly). The layer of
+     * the GPU's pictures says the same rate, so SurfaceFlinger does not take the screen down to
+     * iOS's. What the system gives is its to say.
      */
     @Override
     public void onRefreshRate(int hz) {
         requestedHz = hz;
-        DisplayLink.frameRate(this, hz);
         post(() -> {
             Display display = getDisplay();
-            if (display == null || !(getContext() instanceof Activity)) return;
+            if (display == null || !(getContext() instanceof Activity)) {
+                DisplayLink.frameRate(this, hz);
+                return;
+            }
             Display.Mode now = display.getMode(), best = null;
             for (Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != now.getPhysicalWidth() || m.getPhysicalHeight() != now.getPhysicalHeight())
                     continue;
-                boolean enough = m.getRefreshRate() > hz - 1, bestEnough = best != null && best.getRefreshRate() > hz - 1;
-                if (best == null || (enough && !bestEnough)
-                        || (enough == bestEnough && (enough ? m.getRefreshRate() < best.getRefreshRate()
-                                                            : m.getRefreshRate() > best.getRefreshRate())))
-                    best = m;
+                if (best == null || m.getRefreshRate() > best.getRefreshRate()) best = m;
             }
+            int rate = best != null ? Math.max(hz, Math.round(best.getRefreshRate())) : hz;
+            requestedHz = rate;  // what surfaceCreated tells a new layer again
+            DisplayLink.frameRate(this, rate);
             if (best == null) return;
             Window window = ((Activity) getContext()).getWindow();
+            if (android.os.Build.VERSION.SDK_INT >= 35) {
+                // Not lowered for the battery's sake while iOS is on the screen (Android 15).
+                try {
+                    Window.class.getMethod("setFrameRatePowerSavingsBalanced", boolean.class).invoke(window, false);
+                } catch (Throwable ignored) {
+                    // a system without it
+                }
+            }
             WindowManager.LayoutParams attrs = window.getAttributes();
             if (attrs.preferredDisplayModeId == best.getModeId()) return;
             attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = best.getRefreshRate();
             window.setAttributes(attrs);
         });
     }
