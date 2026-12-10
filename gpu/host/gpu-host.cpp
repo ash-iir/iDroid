@@ -310,8 +310,16 @@ struct Client {
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
+  // Its completion thread's wait (WaitCompletions), told only when `wakes` moves or the client
+  // closes: on the shared changed_ every completion of any client, and every call's end, woke
+  // every client's completion thread, each to poll its socket and sleep again.
+  std::condition_variable woke;
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
+  // The same second's GPU time with the buffers' overlaps counted once (their union): what the
+  // GPU was busy for this client. The sum above counts a span twice where two buffers' timestamps
+  // overlap (pipelined buffers, a buffer that waits on an event between its timestamps).
+  uint64_t gpu_busy_ns = 0, gpu_busy_end_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
   std::map<uint32_t, uint64_t> submits_noted;  // -v: a Submit's message type -> count
   std::chrono::steady_clock::time_point calls_since;
@@ -830,10 +838,11 @@ class Host {
           q.last_producer = producer;
           if (producer != load64(complete + kConsumer)) {
             c->wakes++;
-            woke = true;
+            c->woke.notify_all();
           }
         }
       }
+      // (A completion moved: a CPU lock that waits for a buffer looks again.)
       if (woke) changed_.notify_all();
     }
   }
@@ -1032,6 +1041,7 @@ class Host {
         c->closed = true;
         closer = true;
         changed_.notify_all();
+        c->woke.notify_all();
         // Its calls in flight leave first: each sees the close at its next look.
         changed_.wait(hold, [&] { return c->calls == 0; });
       }
@@ -1156,7 +1166,8 @@ class Host {
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
     std::lock_guard<std::mutex> hold(lock_);
     c.calls--;
-    changed_.notify_all();
+    // Only a close waits for the calls in flight (detach): no one else is told of a call's end.
+    if (c.closed) changed_.notify_all();
     if (g_verbose) note_call(c, rq.op, rq.selector, took);
     return r;
   }
@@ -1600,7 +1611,7 @@ class Host {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
         std::unique_lock<std::mutex> hold(lock_);
         while (c.wakes == in[0] && !c.closed) {
-          changed_.wait_for(hold, std::chrono::milliseconds(200));
+          c.woke.wait_for(hold, std::chrono::milliseconds(200));
           if (c.wakes == in[0] && !c.closed && peer_gone(fd)) break;
         }
         out[0] = c.wakes;
