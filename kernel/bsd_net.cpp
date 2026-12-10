@@ -509,11 +509,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // WebKit retries QUIC path migration indefinitely without NECP flow
-      // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
-          std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
+      // Network.framework's QUIC retries path migration indefinitely without NECP flow
+      // registrations (seen first in WebKit's networking process). Every process's HTTP/3
+      // goes the same way: CFNetwork in an app, nsurlsessiond, the App Store's and
+      // StoreKit's daemons all race QUIC to UDP 443 against TCP for Apple's hosts, which
+      // advertise h3. A UDP connect to port 443, IPv4 or IPv6, fails at once, so the TCP
+      // candidate wins before QUIC starts migrating.
+      const uint16_t dst_port = dst.storage.ss_family == AF_INET6
+                                    ? reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port
+                                    : reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port;
+      if (!e && (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6) &&
+          dst_port == htons(443)) {
         int type;
         socklen_t length = sizeof type;
         if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
