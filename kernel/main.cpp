@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "battery.h"
+#include "sensors.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "commpage.h"
@@ -156,6 +157,7 @@ int main(int argc, char** argv) {
   }
   shm::init();
   battery::init();  // before the first fork: every guest process reads the same report
+  sensors::init();  // the same for the network and location reports
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
