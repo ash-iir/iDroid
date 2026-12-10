@@ -115,14 +115,27 @@ the app's network access:
 - Outbound access is enabled by default for every guest app and background service,
   including daemons started before an app is opened.
 - The optional `idroid-dns` daemon answers `Network.framework` address lookups through
-  Android's resolver (IPv4 only). `Network.framework` sees a single interface; network
-  changes are not signalled yet.
+  Android's resolver (IPv4 only). `Network.framework` sees a single interface, `en0`, typed
+  Wi-Fi (NECP's functional type `WIFI_INFRA`, listed in each path's result), whatever
+  Android's transport is.
+- A path is satisfied while Android's default network is up: the app reports it
+  (`NetworkWatch.java`, an `IDNW` record on the battery link, `kernel/sensors.h`), and a
+  change makes every process's NECP descriptors readable so `Network.framework` evaluates
+  its paths again. Before the first report the kernel asks the host for an IPv4 route.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
-- WebKit Networking falls back to TCP for HTTPS: IPv4 UDP port 443 attempts via `connectx`
-  return `ENETUNREACH` because QUIC path migration requires NECP flow registrations not yet
-  implemented in `ikernel`.
+- QUIC is not available: a UDP `connectx` to port 443 returns `ENETUNREACH` in every
+  process, so HTTP/3 falls back to TCP. QUIC path migration requires NECP flow
+  registrations not yet implemented in `ikernel`.
+
+## Location
+
+The app reads Android's `LocationManager` while it is in front (`LocationLink.java`, with
+the location permission) and sends each fix as an `IDLC` record on the battery link. ikernel
+keeps the last one (`kernel/sensors.h`) and answers `sysctlbyname("net.idroid.location")`
+with it. `idroid-location` (`guest/location`) gives each new fix to `locationd` as its
+simulated location (`CLSimulationManager`), which `CLLocationManager` reports to apps.
 
 ## Host links (panel & audio)
 

@@ -57,6 +57,22 @@ The project's signing key stays private: any APK signed with it installs as an u
 official app. Sign your own builds with your own key and package name
 ([TRADEMARKS.md](TRADEMARKS.md)); the official app's logs need no rebuild (#57).
 
+## Apple Account, App Store, Wi-Fi and Bluetooth
+
+- **Signing in to an Apple Account does not work**: it needs akd, adid and FairPlay
+  (fairplayd), which rely on the Secure Enclave and Apple-provisioned device keys that do not
+  exist here. They stay disabled.
+- **The App Store**: its daemons (appstored, itunesstored, amsaccountsd, amsengagementd) run on
+  demand, so the store can try to load; browsing without an account may or may not work.
+  **Apps from the App Store will never run**: they are FairPlay-encrypted, and nothing here can
+  decrypt them (the IPA installer refuses them). Install unencrypted IPAs instead.
+- **Wi-Fi in Settings** shows no network: there is no Wi-Fi hardware for wifid. Apps still see
+  the network as Wi-Fi (`Network.framework`, see docs/architecture.md), online while Android is.
+- **Bluetooth** has no hardware behind it, and bluetoothd may crash on Mach IPC errors (seen on a
+  fork test build). Android's Bluetooth cannot be passed through.
+- **Location** comes from Android's location (granted to iDroid) as a simulated location; apps
+  that check `CLLocation.sourceInformation` see it as simulated.
+
 ## How to report
 
 Long-press iDroid's icon → **Settings** → **Share logs**, after the problem and before opening the
