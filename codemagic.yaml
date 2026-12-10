@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Fork only: the same build as .github/workflows/apk.yml, on Codemagic's Mac (M2), for when GitHub's
+# hosted macOS pool cannot take the job. The signing key comes from the secure variable group
+# "signing" (ANDROID_KEYSTORE, base64), the same key as the GitHub secret.
+workflows:
+  apk:
+    name: iDroid APK
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 27.2
+      groups:
+        - signing
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/work/src/reims-vgpu/target
+        - $CM_BUILD_DIR/build/gpu/driver
+    scripts:
+      - name: Upstream tags
+        script: |
+          git fetch --unshallow 2>/dev/null || true
+          git describe --tags --match 'v[0-9]*' >/dev/null 2>&1 || git fetch --no-tags https://github.com/tiann/iDroid.git '+refs/tags/v*:refs/tags/v*'
+          git describe --tags --match 'v[0-9]*'
+      - name: Toolchains
+        script: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/programs/android-sdk-macosx}}"
+          echo "ANDROID_HOME=$SDK" >> $CM_ENV
+          SM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          yes | "$SM" --sdk_root="$SDK" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> $CM_ENV
+          test -f "$SDK/platforms/android-36/android.jar"
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install go cmake ninja meson bison flex glslang rustup 2>/dev/null || true
+          command -v rustup || brew install rustup-init
+          rustup-init -y --no-modify-path 2>/dev/null || true
+          echo "PATH=$HOME/.cargo/bin:$(brew --prefix rustup)/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" >> $CM_ENV
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml
+      - name: GPU sources
+        script: |
+          scripts/gpu-sources.sh
+          cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android
+      - name: ikernel
+        script: scripts/build.sh
+      - name: Speaker driver, IPA installer and DNS bridge (iOS)
+        script: |
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+      - name: GPU library, Metal bundle, host
+        script: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+      - name: Turnip and libadrenotools
+        script: |
+          [ -n "$(ls build/gpu/driver 2>/dev/null)" ] || scripts/build-gpu.sh driver
+      - name: Signing key
+        script: |
+          mkdir -p build
+          test -n "$ANDROID_KEYSTORE"
+          echo "$ANDROID_KEYSTORE" | base64 --decode > build/debug.keystore
+      - name: APK
+        script: |
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          NAME=iDroid-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
+    artifacts:
+      - out/*.apk
+      - out/*.sha256
+      - build/apk.log
