@@ -821,63 +821,24 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
-  if (a[1] == 9) {  // COPY_INTERFACE (XNU bsd/net/necp.h struct necp_interface_details, 108 bytes)
+  if (a[1] == 9) {  // COPY_INTERFACE
     struct Interface {
       char name[16];
       uint32_t index, generation, type, delegate, flags, mtu;
-      uint8_t ipv4_signature[20];
-      uint8_t ipv4_signature_len;
-      uint8_t ipv6_signature[20];
-      uint8_t ipv6_signature_len;
-      uint16_t pad0;
-      uint32_t ipv4_netmask;
-      uint32_t ipv4_broadcast;
-      uint32_t tso_max_segment_size_v4;
-      uint32_t tso_max_segment_size_v6;
-      uint32_t hwcsum_flags;
-      uint8_t radio_type;
-      uint8_t radio_channel;
-      uint8_t l4s_mode;
-      uint8_t pad1;
     };
-    static_assert(sizeof(Interface) == 108);
-    if (a[3] != 4 || size < 40) return Sys::fail(d::EINVAL_);
+    if (a[3] != 4 || size < sizeof(Interface)) return Sys::fail(d::EINVAL_);
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
     // en0 is a Wi-Fi network (functional type IFRTYPE_FUNCTIONAL_WIFI_INFRA, 3), whatever
     // Android's network is: an iPhone's one infrastructure interface, never expensive or
     // constrained, so no app holds back or asks for cellular data it cannot have (no
-    // CommCenter here). Flags: SUPPORTS_MULTICAST | HAS_DNS [| HAS_NETMASK | HAS_BROADCAST | IPV4_ROUTABLE].
-    if (req_index == kInterfaceIndex) {
-      memcpy(iface.name, "en0", 4);
-      iface.index = kInterfaceIndex;
-      iface.generation = 1;
-      iface.type = 3;
-      iface.mtu = 1500;
-      iface.flags = 0x0200u | 0x0400u;  // SUPPORTS_MULTICAST | HAS_DNS
-      uint32_t ip = 0;
-      if (online()) {
-        iface.flags |= 0x1000u;  // IPV4_ROUTABLE
-        if (probe_host_ipv4(&ip) && ip != 0) {
-          uint32_t mask = htonl(0xffffff00u);
-          iface.flags |= 0x0080u | 0x0100u;  // HAS_NETMASK | HAS_BROADCAST
-          iface.ipv4_netmask = mask;
-          iface.ipv4_broadcast = ip | ~mask;
-        }
-      }
-    } else if (req_index == 1) {
-      memcpy(iface.name, "lo0", 4);
-      iface.index = 1;
-      iface.generation = 1;
-      iface.type = 1;
-      iface.flags = 0x0200u;  // SUPPORTS_MULTICAST
-      iface.mtu = 16384;
-    } else {
-      return Sys::fail(d::ENOENT_);
-    }
+    // CommCenter here). Flags: NECP_INTERFACE_FLAG_HAS_DNS | NECP_INTERFACE_FLAG_IPV4_ROUTABLE.
+    if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
+    else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
+    else return Sys::fail(d::ENOENT_);
     memset(buf, 0, size);
-    memcpy(buf, &iface, std::min(size, sizeof iface));
+    memcpy(buf, &iface, sizeof iface);
     return Sys::ok();
   }
   if (a[3] != 16) return Sys::fail(d::EINVAL_);
@@ -892,8 +853,7 @@ Sys necp_action(const uint64_t* a) {
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
       if (a[1] != 4) necp_drain();  // the update the descriptor woke for is taken
       // NECP results use packed TLVs with a one-byte type and a native 32-bit length:
-      // FLAGS (SATISFIED | HAS_IPV4 | ALLOW_QOS_MARKING | IS_GLOBAL_INTERNET while online),
-      // POLICY_RESULT (PASS), INTERFACE_INDEX,
+      // FLAGS (SATISFIED | HAS_IPV4 while online), POLICY_RESULT (PASS), INTERFACE_INDEX,
       // EFFECTIVE_MTU and, while online, INTERFACE (generation, index) as XNU writes for the
       // interface a path goes over: Network.framework's path lists its interfaces from it
       // (nw_path_uses_interface_type, an interface type of Wi-Fi), where without it a
@@ -901,7 +861,7 @@ Sys necp_action(const uint64_t* a) {
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
       struct __attribute__((packed)) InterfaceField { uint8_t type; uint32_t length, generation, index; };
       const bool up = online();
-      Field result[] = {{7, 4, up ? 0x101024u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
+      Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
       InterfaceField iface = {8, 8, 1, kInterfaceIndex};
       const size_t total = sizeof result + (up ? sizeof iface : 0);
       if (size < total) return Sys::fail(d::ERANGE_);
