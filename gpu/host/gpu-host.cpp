@@ -200,7 +200,8 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
-bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+bool g_batch = true;
+unsigned g_refresh_hz = 60;  // --refresh: the display's rate  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -2549,9 +2550,13 @@ class Host {
       post_present(surface);
       display_out_->note_presented();
     }
-    if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
+    // The caller (ikernel's swap thread) waits for the picture at most about a refresh: past
+    // that it goes on with the surface held (freed at the next swap, as a panel that scans it
+    // out frees it), rather than holding the next swap back for up to 50 ms.
+    const int wait_ms = present_drawn_ms();
+    if (display_out_->wait_drawn(before, wait_ms)) *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+      say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, wait_ms,
           (unsigned long long)presents_not_drawn_.load());
     return kIOReturnSuccess;
   }
@@ -2704,7 +2709,9 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
+  // How long a present waits for its picture: a refresh and a half (12 ms at 120 Hz, 25 at 60),
+  // where it was 50 ms whatever the rate.
+  static int present_drawn_ms() { return static_cast<int>(1500 / (g_refresh_hz ? g_refresh_hz : 60)); }
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   uint32_t present_ids_ = 0;
@@ -2778,7 +2785,10 @@ int main(int argc, char** argv) {
       // the rate of the device's display, at which it answers presents. Read by the library's
       // Android window as it makes the device.
       const unsigned hz = static_cast<unsigned>(strtoul(argv[++arg], nullptr, 0));
-      if (hz >= 30 && hz <= 240) setenv("REIMS_VGPU_ANDROID_REFRESH_HZ", std::to_string(hz).c_str(), 1);
+      if (hz >= 30 && hz <= 240) {
+        setenv("REIMS_VGPU_ANDROID_REFRESH_HZ", std::to_string(hz).c_str(), 1);
+        g_refresh_hz = hz;
+      }
     } else {
       break;
     }
