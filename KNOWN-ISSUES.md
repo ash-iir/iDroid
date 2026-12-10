@@ -63,11 +63,16 @@ official app. Sign your own builds with your own key and package name
   (fairplayd), which rely on the Secure Enclave and Apple-provisioned device keys that do not
   exist here. They stay disabled.
 - **The App Store**: its daemons (appstored, itunesstored, amsaccountsd, amsengagementd) run on
-  demand, so the store can try to load; browsing without an account may or may not work.
+  demand and load the store's configuration, but its pages (Today, Apps, Search results) come
+  from Apple's media API, which needs a token whose request is signed with FairPlay (AMS
+  "Mescal": "Failed to determine FairPlay device type"). Without fairplayd the token request
+  fails ("Token request encoding failed"), so the store shows "Cannot Connect" even with a
+  working network.
   **Apps from the App Store will never run**: they are FairPlay-encrypted, and nothing here can
   decrypt them (the IPA installer refuses them). Install unencrypted IPAs instead.
-- **Wi-Fi in Settings** shows no network: there is no Wi-Fi hardware for wifid. Apps still see
-  the network as Wi-Fi (`Network.framework`, see docs/architecture.md), online while Android is.
+- **Wi-Fi in Settings** is off and shows no network: Settings asks wifid, which has no Wi-Fi
+  hardware (an Apple80211 driver) behind it. Apps still see the network as Wi-Fi
+  (`Network.framework`, see docs/architecture.md), online while Android is.
 - **Bluetooth** has no hardware behind it, and bluetoothd may crash on Mach IPC errors (seen on a
   fork test build). Android's Bluetooth cannot be passed through.
 - **Location** comes from Android's location (granted to iDroid) as a simulated location; apps
