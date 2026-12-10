@@ -2282,10 +2282,10 @@ index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb5109631
  #[cfg(target_os = "macos")]
 diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f704147f5
+index 0000000000000000000000000000000000000000..5701a68b80f76e792354183c99f765cfc229a447
 --- /dev/null
 +++ b/crates/reims-vgpu-window/src/native/android.rs
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,373 @@
 +//! The window on Android: the host's own `ANativeWindow`, which a display is drawn into through
 +//! a Vulkan swapchain over it.
 +//!
@@ -2314,7 +2314,8 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +//! (`ANativeWindow_getWidth` and `ANativeWindow_getHeight`), a pixel a point, and the image its
 +//! whole area until the guest sets a scanout, whose mode it then takes, aspect-fit
 +//! (`crate::geometry::layout`). The host's screens are one screen of the size the window had
-+//! when it was given, at [`REFRESH_HZ`] ([`host_screens`]).
++//! when it was given, at the rate the host names in `REIMS_VGPU_ANDROID_REFRESH_HZ` (its screen's
++//! fastest, which the `ANativeWindow` does not say), else [`REFRESH_HZ`] ([`host_screens`]).
 +//!
 +//! **What it does not do.** It takes no input, draws no cursor of the guest's and asks no
 +//! question: the host's own window does what it wants of those.
@@ -2344,8 +2345,26 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +/// (`native/sdl_thread/render.rs`): a presenter's first swapchain is made on it.
 +const STACK: usize = 8 << 20;
 +
-+/// The rate the host's one screen runs at, in Hz ([`host_screens`]): the window names none.
++/// The rate the host's one screen runs at, in Hz ([`host_screens`]), where the host names none:
++/// the window names none.
 +const REFRESH_HZ: f64 = 60.0;
++
++/// The variable the host names its screen's rate in, in Hz (30 to 240), before it makes the
++/// device: iDroid's gpu-host sets it from its `--refresh` (the phone's fastest mode).
++const REFRESH_VAR: &str = "REIMS_VGPU_ANDROID_REFRESH_HZ";
++
++/// The host's screen's rate: [`REFRESH_VAR`]'s where it names one from 30 to 240 Hz, else
++/// [`REFRESH_HZ`]. Read once.
++fn refresh_hz() -> f64 {
++    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
++    *RATE.get_or_init(|| {
++        std::env::var(REFRESH_VAR)
++            .ok()
++            .and_then(|v| v.trim().parse::<f64>().ok())
++            .filter(|hz| hz.is_finite() && (30.0..=240.0).contains(hz))
++            .unwrap_or(REFRESH_HZ)
++    })
++}
 +
 +// The NDK's `ANativeWindow` calls (`android/native_window.h`), in `libnativewindow.so` from API
 +// level 26.
@@ -2626,7 +2645,7 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +}
 +
 +/// The host's screens: one of the size the window the host gave last had when it was given, a
-+/// pixel a point, at [`REFRESH_HZ`]; none where the host gave no window.
++/// pixel a point, at [`refresh_hz`]; none where the host gave no window.
 +pub(crate) fn host_screens() -> Vec<HostScreen> {
 +    let pixels = GIVEN.lock().pixels;
 +    pixels
@@ -2634,8 +2653,8 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +            id: 0,
 +            pixels,
 +            scale: 1.0,
-+            refresh_hz: REFRESH_HZ,
-+            rates_hz: vec![REFRESH_HZ],
++            refresh_hz: refresh_hz(),
++            rates_hz: vec![refresh_hz()],
 +        })
 +        .into_iter()
 +        .collect()

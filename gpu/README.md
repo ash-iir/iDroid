@@ -182,7 +182,16 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time;
+`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time (the
+sum of its command buffers' spans, and `busy`: their union, overlaps counted once), a line
+`the GPU in all: busy … (N%)` over every client (at 100% the GPU limits the frame rate; well
+below it, a CPU or a wait does), and every 10 s (`--counts S`) the library's pacing line
+(`reims-vgpu: pacing over …`: presents a second, the GPU's time a frame, the library's threads'
+CPU). `REIMS_VGPU_LOG=warn,reims_vgpu::summary=debug` (`--env`) adds the library's summary every
+10 s: rt's barriers, rendering interrupts, attachment-shadow copies and their bytes, pipelines made
+at encode and the window's own times, which say where a frame's GPU time goes.
+`--refresh HZ` gives the device's display the screen's rate (the app passes the fastest mode's;
+the library's Android window names 60 otherwise);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
 and queues to its log.
 

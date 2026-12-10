@@ -2,7 +2,7 @@
 
 // gpu-host: the GPU's host process for ikernel's guests.
 //
-//   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET
+//   gpu-host [-v] [--display RELAY [--mode WxH]] [--refresh HZ] [--surface-ram MiB] [--counts S] SOCKET
 //                                                   ("@name": the abstract namespace)
 //
 // It holds reims-vgpu's graphics device (libreims_vgpu, on this host's Vulkan) and does for
@@ -206,6 +206,7 @@ bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+unsigned g_refresh_hz = 60;  // --refresh: the display's rate
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -2158,17 +2159,43 @@ class Host {
     if (!c.gpu_first_ns) c.gpu_first_ns = start_ns;
     ++c.gpu_buffers;
     c.gpu_ns += end_ns - start_ns;
+    busy_add(c.gpu_busy_ns, c.gpu_busy_end_ns, start_ns, end_ns);
+    note_gpu_all(start_ns, end_ns);
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
     if (end_ns > c.gpu_last_ns) c.gpu_last_ns = end_ns;
     if (c.gpu_last_ns - c.gpu_first_ns < 1000000000ull) return;
-    VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
-            "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
+    VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f; %.1f ms busy, "
+            "overlaps once); posted %llu (%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute "
+            "encoders, %llu dispatches",
             c.name.c_str(), (unsigned long long)c.gpu_buffers, (c.gpu_last_ns - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
-            c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
-            (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
-            (unsigned long long)c.computes, (unsigned long long)c.dispatches);
+            c.gpu_longest_ns / 1e6, c.gpu_busy_ns / 1e6, (unsigned long long)c.posted_buffers,
+            (unsigned long long)(c.posted_bytes >> 10), (unsigned long long)c.passes, (unsigned long long)c.draws,
+            (unsigned long long)c.blits, (unsigned long long)c.computes, (unsigned long long)c.dispatches);
     c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = c.gpu_last_ns = 0;
+    c.gpu_busy_ns = 0;  // (the end stays: a buffer that overlaps the last one counts its new part alone)
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
+  }
+
+  // Adds [start, end) to a union of spans that arrive roughly in order: what lies past `last_end`
+  // alone. A span that starts before an earlier one ended counts only its part after that end.
+  static void busy_add(uint64_t& busy, uint64_t& last_end, uint64_t start_ns, uint64_t end_ns) {
+    if (end_ns <= last_end) return;
+    busy += end_ns - std::max(start_ns, last_end);
+    last_end = end_ns;
+  }
+
+  // -v: once a second, the GPU's busy time over every client's command buffers (their union, as
+  // the device's timestamps place them): the share of the GPU the guests use, whoever they are.
+  // At 100% the GPU limits the frame rate; well below, the CPU or a wait does.
+  void note_gpu_all(uint64_t start_ns, uint64_t end_ns) {
+    if (!gpu_all_first_ns_) gpu_all_first_ns_ = start_ns;
+    ++gpu_all_buffers_;
+    busy_add(gpu_all_busy_ns_, gpu_all_end_ns_, start_ns, end_ns);
+    if (gpu_all_end_ns_ - gpu_all_first_ns_ < 1000000000ull) return;
+    const double span = (gpu_all_end_ns_ - gpu_all_first_ns_) / 1e9;
+    VERBOSE("the GPU in all: busy %.1f ms in %.2f s (%.0f%%), %llu command buffers", gpu_all_busy_ns_ / 1e6, span,
+            span > 0 ? gpu_all_busy_ns_ / 1e7 / span : 0.0, (unsigned long long)gpu_all_buffers_);
+    gpu_all_first_ns_ = gpu_all_buffers_ = gpu_all_busy_ns_ = 0;
   }
 
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
@@ -2325,7 +2352,12 @@ class Host {
     release.size = kSurfaceTotal;
     std::vector<uint8_t> reply;
     // As a block's free: the display lets go of the surface it shows where the release waits.
-    bool asked = false;
+    // Where the surface is the one the display shows, it lets go of it before the release: the
+    // device answers the release only once no present holds the block, and the caller (the
+    // compositor's thread, which would present the next frame) waits for the answer, so the
+    // release waited out post's first look of 200 ms every time (selector 8's calls of ~50 to
+    // 200 ms each, and a frame rate of 16 a second meanwhile, on the phone).
+    bool asked = present_none("its surface block is released", surface);
     post(bytes_of(release), RGFX_EVT_COMPLETE, &reply, nullptr, [&] {
       if (!asked) asked = present_none("a surface block's release waits");
       return false;
@@ -2589,17 +2621,22 @@ class Host {
       post_present(surface);
       display_out_->note_presented();
     }
-    if (display_out_->wait_drawn(before, kPresentDrawnMs)) *copied = 1;
+    // The caller (ikernel's swap thread) waits for the picture at most about a refresh: past
+    // that it goes on with the surface held (freed at the next swap, as a panel that scans it
+    // out frees it), rather than holding the next swap back for up to 50 ms.
+    const int wait_ms = present_drawn_ms();
+    if (display_out_->wait_drawn(before, wait_ms)) *copied = 1;
     else if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-      say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
+      say("the display: no picture of surface %u's present after %d ms (%llu so far)", surface, wait_ms,
           (unsigned long long)presents_not_drawn_.load());
     return kIOReturnSuccess;
   }
 
-  // The display shows no surface, where it showed one. `why` for the log, null for none.
-  bool present_none(const char* why) {
+  // The display shows no surface, where it showed one (with `only`, where that one is `only`).
+  // `why` for the log, null for none.
+  bool present_none(const char* why, uint32_t only = 0) {
     std::lock_guard<std::mutex> hold(present_lock_);
-    if (!shown_surface_) return false;
+    if (!shown_surface_ || (only && shown_surface_ != only)) return false;
     if (why) VERBOSE("the display lets go of surface %u: %s", shown_surface_, why);
     post_present(0);
     return true;
@@ -2714,6 +2751,8 @@ class Host {
   std::map<uint64_t, Waiter> waiters_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
+  // -v: every client's command buffers' GPU time this second, overlaps counted once (note_gpu_all).
+  uint64_t gpu_all_first_ns_ = 0, gpu_all_end_ns_ = 0, gpu_all_busy_ns_ = 0, gpu_all_buffers_ = 0;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
   uint32_t next_context_ = 1;
@@ -2741,7 +2780,9 @@ class Host {
   uint32_t surfaces_refused_ = 0, surface_downloads_refused_ = 0, surface_waits_out_ = 0;
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
-  static constexpr int kPresentDrawnMs = 50;  // how long a present waits for its picture
+  // How long a present waits for its picture: a refresh and a half (12 ms at 120 Hz, 25 at 60),
+  // where it was 50 ms whatever the rate.
+  static int present_drawn_ms() { return static_cast<int>(1500 / (g_refresh_hz ? g_refresh_hz : 60)); }
   std::atomic<uint64_t> presents_not_drawn_{0};
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
   uint32_t present_ids_ = 0;
@@ -2832,6 +2873,7 @@ int main(int argc, char** argv) {
   const char* driver = nullptr;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
+  unsigned counts_every_s = 10;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
@@ -2861,13 +2903,25 @@ int main(int argc, char** argv) {
       driver = argv[++arg];
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--counts") && arg + 1 < argc) {
+      counts_every_s = static_cast<unsigned>(strtoul(argv[++arg], nullptr, 0));
+    } else if (!strcmp(argv[arg], "--refresh") && arg + 1 < argc) {
+      // The display's refresh rate (the Android window names none; the library's default is 60):
+      // the rate of the device's display, at which it answers presents. Read by the library's
+      // Android window as it makes the device.
+      const unsigned hz = static_cast<unsigned>(strtoul(argv[++arg], nullptr, 0));
+      if (hz >= 30 && hz <= 240) {
+        setenv("REIMS_VGPU_ANDROID_REFRESH_HZ", std::to_string(hz).c_str(), 1);
+        g_refresh_hz = hz;
+      }
     } else {
       break;
     }
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch] [--driver DIR] SOCKET\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--refresh HZ] [--surface-ram MiB]\n"
+            "                [--no-batch] [--counts S] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -2878,6 +2932,8 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --refresh HZ     the display's refresh rate (60): the screen's fastest, 30 to 240\n"
+            "  --counts S       with -v, the library's pacing line every S seconds (10; 0: none)\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"
             "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
@@ -2926,6 +2982,18 @@ int main(int argc, char** argv) {
         else host.dump();
       }
   }).detach();
+  if (g_verbose && counts_every_s > 0) {
+    // -v: the library's pacing line every so often (rvg_write_counts): presents a second, the
+    // GPU's time a frame and its busy share with overlapping command buffers counted once, and the
+    // CPU time of the library's threads by role. It says whether the GPU, the host's threads or
+    // the guest limit the frame rate, which the per-client sums above cannot.
+    std::thread([counts_every_s] {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(counts_every_s));
+        rvg_write_counts();
+      }
+    }).detach();
+  }
   say("listening on %s", path);
   for (;;) {
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
