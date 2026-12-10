@@ -377,6 +377,119 @@ Sys tcp_connection_info(int fd, const uint64_t* a) {
   return Sys::ok();
 }
 
+// Darwin IPPROTO_TCP TCP_INFO (0x200, XNU bsd/netinet/tcp_private.h struct tcp_info).
+Sys tcp_info_option(int fd, const uint64_t* a) {
+  if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+  auto* len = gp<socklen_t>(a[4]);
+  if (*len && !vm::range_in_guest(a[3], *len)) return Sys::fail(d::EFAULT_);
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) < 0) return Sys::fail(d::err(errno));
+  struct DarwinTcpInfo {
+    uint8_t tcpi_state;
+    uint8_t tcpi_options;
+    uint8_t tcpi_snd_wscale;
+    uint8_t tcpi_rcv_wscale;
+    uint32_t tcpi_flags;
+    uint32_t tcpi_rto;
+    uint32_t tcpi_snd_mss;
+    uint32_t tcpi_rcv_mss;
+    uint32_t tcpi_rttcur;
+    uint32_t tcpi_srtt;
+    uint32_t tcpi_rttvar;
+    uint32_t tcpi_rttbest;
+    uint32_t tcpi_snd_ssthresh;
+    uint32_t tcpi_snd_cwnd;
+    uint32_t tcpi_rcv_space;
+    uint32_t tcpi_snd_wnd;
+    uint32_t tcpi_snd_nxt;
+    uint32_t tcpi_rcv_nxt;
+    int32_t tcpi_last_outif;
+    uint32_t tcpi_snd_sbbytes;
+    uint64_t tcpi_txpackets;
+    uint64_t tcpi_txbytes;
+    uint64_t tcpi_txretransmitbytes;
+    uint64_t tcpi_txunacked;
+    uint64_t tcpi_rxpackets;
+    uint64_t tcpi_rxbytes;
+    uint64_t tcpi_rxduplicatebytes;
+    uint64_t tcpi_rxoutoforderbytes;
+    uint64_t tcpi_snd_bw;
+    uint8_t tcpi_synrexmits;
+    uint8_t tcpi_unused1;
+    uint16_t tcpi_unused2;
+    uint32_t pad_cell;
+    uint64_t tcpi_cell_rxpackets;
+    uint64_t tcpi_cell_rxbytes;
+    uint64_t tcpi_cell_txpackets;
+    uint64_t tcpi_cell_txbytes;
+    uint64_t tcpi_wifi_rxpackets;
+    uint64_t tcpi_wifi_rxbytes;
+    uint64_t tcpi_wifi_txpackets;
+    uint64_t tcpi_wifi_txbytes;
+    uint64_t tcpi_wired_rxpackets;
+    uint64_t tcpi_wired_rxbytes;
+    uint64_t tcpi_wired_txpackets;
+    uint64_t tcpi_wired_txbytes;
+    uint32_t tcpi_connstatus;
+    uint16_t tcpi_tfo_bits;
+    uint16_t tcpi_ecn_if_bits;
+    uint32_t tcpi_ecn_recv_ce;
+    uint32_t tcpi_ecn_recv_cwr;
+    uint32_t tcpi_rcvoopack;
+    uint32_t tcpi_pawsdrop;
+    uint32_t tcpi_sack_recovery_episode;
+    uint32_t tcpi_reordered_pkts;
+    uint32_t tcpi_dsack_sent;
+    uint32_t tcpi_dsack_recvd;
+    uint32_t tcpi_flowhash;
+    uint32_t pad_txretrans;
+    uint64_t tcpi_txretransmitpackets;
+    uint32_t tcpi_rcv_srtt;
+    uint32_t tcpi_client_accecn_state;
+    uint32_t tcpi_server_accecn_state;
+    uint32_t pad_ecn;
+    uint64_t tcpi_ecn_capable_packets_sent;
+    uint64_t tcpi_ecn_capable_packets_acked;
+    uint64_t tcpi_ecn_capable_packets_marked;
+    uint64_t tcpi_ecn_capable_packets_lost;
+    uint64_t tcpi_received_ce_packets;
+    uint64_t tcpi_received_ect0_bytes;
+    uint64_t tcpi_received_ect1_bytes;
+    uint64_t tcpi_received_ce_bytes;
+    uint64_t tcpi_delivered_ect0_bytes;
+    uint64_t tcpi_delivered_ect1_bytes;
+    uint64_t tcpi_delivered_ce_bytes;
+    uint64_t tcpi_flow_control_total_time;
+    uint64_t tcpi_rcvwnd_limited_total_time;
+    uint64_t tcpi_pacing_rate;
+    uint64_t tcpi_max_pacing_rate;
+  } info{};
+  static_assert(sizeof(DarwinTcpInfo) == 440);
+  info.tcpi_state = darwin_tcp_state(ti.tcpi_state);
+  info.tcpi_snd_wscale = ti.tcpi_snd_wscale;
+  info.tcpi_rcv_wscale = ti.tcpi_rcv_wscale;
+  info.tcpi_rto = ti.tcpi_rto / 1000;
+  info.tcpi_snd_mss = ti.tcpi_snd_mss;
+  info.tcpi_rcv_mss = ti.tcpi_rcv_mss;
+  info.tcpi_rttcur = ti.tcpi_rtt / 1000;
+  info.tcpi_srtt = ti.tcpi_rtt / 1000;
+  info.tcpi_rttvar = ti.tcpi_rttvar / 1000;
+  info.tcpi_rttbest = ti.tcpi_min_rtt / 1000;
+  info.tcpi_snd_ssthresh = ti.tcpi_snd_ssthresh;
+  info.tcpi_snd_cwnd = ti.tcpi_snd_cwnd;
+  info.tcpi_last_outif = kInterfaceIndex;
+  info.tcpi_ecn_if_bits = (1u << 7) | (1u << 9);  // tcpi_if_wifi | tcpi_if_wifi_infra
+  socklen_t n = std::min<socklen_t>(*len, sizeof info);
+  if (n) {
+    memobj::prepare_write(a[3], n);
+    memcpy(gp<void>(a[3]), &info, n);
+  }
+  memobj::prepare_write(a[4], sizeof *len);
+  *len = n;
+  return Sys::ok();
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   const int raw_level = static_cast<int>(a[1]), raw_opt = static_cast<int>(a[2]);
   int level = raw_level, opt = raw_opt;
@@ -430,36 +543,45 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x1021:  // SO_NKE
       case 0x1023:  // SO_NOADDRERR
       case 0x1024:  // SO_NWRITE
-      case 0x1025:  // SO_REUSESHAREUID
-      case 0x1026:  // SO_NOTIFYCONFLICT
-      case 0x1029:  // SO_NOWAKEFROMSLEEP
-      case 0x102a:  // SO_NOAPNFALLBK
-      case 0x1082:  // SO_RANDOMPORT
-      case 0x1083:  // SO_NP_EXTENSIONS
-      case 0x1086:  // SO_TRAFFIC_CLASS
-      case 0x1087:  // SO_RECV_TRAFFIC_CLASS
-      case 0x1090:  // SO_EXTBKIDLE
-      case 0x1104:  // SO_RECV_ANYIF
-      case 0x1105:  // SO_RESTRICTIONS
-      case 0x1106:  // SO_FLOW_DIVERT_TOKEN
-      case 0x1107:  // SO_DELEGATED
-      case 0x1108:  // SO_DELEGATED_UUID
-      case 0x1109:  // SO_NECP_ATTRIBUTES
-      case 0x1110:  // SO_CFIL_SOCK_ID
-      case 0x1111:  // SO_NECP_CLIENTUUID
-      case 0x1112:  // SO_NUMRCVPKT
-      case 0x1113:  // SO_NECP_LISTENUUID
-      case 0x1115:  // SO_NETSVC_MARKING_LEVEL
-      case 0x1116:  // SO_NET_SERVICE_TYPE
-      case 0x1118:  // SO_INTCOPROC_ALLOW
-      case 0x1119:  // SO_MARK_WAKE_PKT
-      case 0x1120:  // SO_RECV_WAKE_PKT
-      case 0x1121:  // SO_TRAFFIC_CLASS_STATS
-      case 0x1122:  // SO_POLICY_FAIL_MSG
+      case 0x1025:   // SO_REUSESHAREUID
+      case 0x1026:   // SO_NOTIFYCONFLICT
+      case 0x1081:   // SO_RESTRICTIONS
+      case 0x1082:   // SO_RANDOMPORT
+      case 0x1083:   // SO_NP_EXTENSIONS
+      case 0x1085:   // SO_EXECPATH
+      case 0x1086:   // SO_TRAFFIC_CLASS
+      case 0x1087:   // SO_RECV_TRAFFIC_CLASS
+      case 0x1090:   // SO_PRIVILEGED_TRAFFIC_CLASS
+      case 0x1104:   // SO_RECV_ANYIF
+      case 0x1105:   // SO_TRAFFIC_MGT_BACKGROUND
+      case 0x1106:   // SO_FLOW_DIVERT_TOKEN
+      case 0x1107:   // SO_DELEGATED
+      case 0x1108:   // SO_DELEGATED_UUID
+      case 0x1109:   // SO_NECP_ATTRIBUTES
+      case 0x1110:   // SO_CFIL_SOCK_ID
+      case 0x1111:   // SO_NECP_CLIENTUUID
+      case 0x1112:   // SO_NUMRCVPKT
+      case 0x1113:   // SO_NECP_LISTENUUID
+      case 0x1114:   // SO_EXTENDED_BK_IDLE
+      case 0x1115:   // SO_NETSVC_MARKING_LEVEL
+      case 0x1116:   // SO_NET_SERVICE_TYPE
+      case 0x1118:   // SO_INTCOPROC_ALLOW
+      case 0x1119:   // SO_MARK_WAKE_PKT
+      case 0x1120:   // SO_RECV_WAKE_PKT
+      case 0x1121:   // SO_TRAFFIC_CLASS_STATS
+      case 0x1122:   // SO_POLICY_FAIL_MSG
       case 0x1123:
       case 0x1124:
       case 0x1125:
       case 0x1126:
+      case 0x1130:   // SO_FALLBACK_MODE
+      case 0x1132:   // SO_MARK_CELLFALLBACK_UUID
+      case 0x1133:   // SO_APPLICATION_ID
+      case 0x1135:   // SO_MARK_DOMAIN_INFO_SILENT
+      case 0x1136:   // SO_MAX_PACING_RATE
+      case 0x1137:   // SO_CONNECTION_IDLE
+      case 0x10000:  // SO_NOWAKEFROMSLEEP
+      case 0x20000:  // SO_NOAPNFALLBK
         return advisory_option(a, get);
       default:
         ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
@@ -517,6 +639,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 0x106:  // TCP_CONNECTION_INFO
         if (!get) return Sys::ok();
         return tcp_connection_info(fd, a);
+      case 0x200:  // TCP_INFO
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        return tcp_info_option(fd, a);
       case 0x20:   // TCP_CONNECTIONTIMEOUT
       case 0x80:   // TCP_RXT_CONNDROPTIME
       case 0x103:  // TCP_SENDMOREACKS
@@ -831,7 +956,62 @@ bool net_route_write(int fd, uint64_t buf, size_t len, Sys* out) {
   return true;
 }
 
-bool net_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+  if (cmd == 0xc0407398u) {  // SIOCGCONNINFO64 (struct so_cinforeq64, 64 bytes)
+    if (!arg || !vm::range_in_guest(arg, 64)) { *out = Sys::fail(d::EFAULT_); return true; }
+    struct DarwinSoCinfoReq64 {
+      uint32_t scir_cid;
+      uint32_t scir_flags;
+      uint32_t scir_ifindex;
+      int32_t scir_error;
+      uint64_t scir_src;
+      uint32_t scir_src_len;
+      uint32_t pad0;
+      uint64_t scir_dst;
+      uint32_t scir_dst_len;
+      uint32_t scir_aux_type;
+      uint64_t scir_aux_data;
+      uint32_t scir_aux_len;
+      uint32_t pad1;
+    } req{};
+    static_assert(sizeof(DarwinSoCinfoReq64) == 64);
+    memcpy(&req, gp<void>(arg), sizeof req);
+    Address src, dst;
+    bool has_src = getsockname(fd, src.ptr(), &src.len) == 0 &&
+                   (src.storage.ss_family == AF_INET || src.storage.ss_family == AF_INET6);
+    bool has_dst = getpeername(fd, dst.ptr(), &dst.len) == 0 &&
+                   (dst.storage.ss_family == AF_INET || dst.storage.ss_family == AF_INET6);
+    if (!has_src && errno == EBADF) { *out = Sys::fail(d::EBADF_); return true; }
+    req.scir_flags = has_dst ? (0x2u | 0x80u) : 0u;  // CIF_CONNECTED | CIF_PREFERRED
+    req.scir_ifindex = has_dst ? (loopback(dst.storage) ? 1u : kInterfaceIndex) : 0u;
+    int so_err = 0;
+    socklen_t elen = sizeof so_err;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err)
+      req.scir_error = d::err(so_err);
+    else
+      req.scir_error = 0;
+    auto copy_addr = [&](Address& addr, bool have, uint64_t ptr, uint32_t* lenp) -> bool {
+      if (!have) { *lenp = 0; return true; }
+      if (!ptr || !*lenp) { *lenp = addr.len; return true; }
+      uint32_t copy_len = std::min(*lenp, addr.len);
+      if (!vm::range_in_guest(ptr, copy_len)) return false;
+      memobj::prepare_write(ptr, copy_len);
+      uint32_t out_len = *lenp;
+      addr.write(gp<void>(ptr), &out_len);
+      *lenp = out_len;
+      return true;
+    };
+    if (!copy_addr(src, has_src, req.scir_src, &req.scir_src_len) ||
+        !copy_addr(dst, has_dst, req.scir_dst, &req.scir_dst_len)) {
+      *out = Sys::fail(d::EFAULT_);
+      return true;
+    }
+    req.scir_aux_len = 0;
+    memobj::prepare_write(arg, sizeof req);
+    memcpy(gp<void>(arg), &req, sizeof req);
+    *out = Sys::ok();
+    return true;
+  }
   if ((cmd & 0xff00u) != ('i' << 8)) return false;
   const NetIfInfo info = net_if_info();
 
@@ -920,7 +1100,7 @@ bool net_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
       *out = Sys::ok();
       return true;
     }
-    case 0xc020698au: {  // SIOCGIFEFLAGS (uint64_t ifr_eflags)
+    case 0xc020698eu: {  // SIOCGIFEFLAGS (uint64_t ifr_eflags)
       if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
       char ifn[17] = {};
       memcpy(ifn, gp<void>(arg), 16);
@@ -928,6 +1108,26 @@ bool net_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
       uint64_t ef = 0;
       memobj::prepare_write(arg + 16, sizeof ef);
       memcpy(gp<uint8_t>(arg) + 16, &ef, sizeof ef);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02069b5u:    // SIOCSQOSMARKINGENABLED
+    case 0xc02069cdu: {  // SIOCSIFCONSTRAINED
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02069d9u: {  // SIOCGIFGENERATIONID (uint64_t ifr_creation_generation_id)
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      uint64_t gen = 1;
+      memobj::prepare_write(arg + 16, sizeof gen);
+      memcpy(gp<uint8_t>(arg) + 16, &gen, sizeof gen);
       *out = Sys::ok();
       return true;
     }

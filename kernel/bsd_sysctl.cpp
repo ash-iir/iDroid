@@ -231,9 +231,10 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr int kLocationOid = 0x1ffe;   // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
-constexpr char kLocationName[] = "net.idroid.location";  // (sysctlbyname only)
+constexpr char kLocationName[] = "net.idroid.location";
 
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
 // read only. The value: u32 count of fixes, u32 0, i64 age in ms, then sensors::Fix.
@@ -253,12 +254,16 @@ Sys location_value(const uint64_t* a) {
   if (!vm::range_in_guest(a[3], sizeof(uint64_t))) return Sys::fail(d::EFAULT_);
   uint64_t* len = reinterpret_cast<uint64_t*>(a[3]);
   if (!a[2]) {
-    *len = sizeof v;
+    uint64_t sz = sizeof v;
+    memobj::prepare_write(a[3], sizeof sz);
+    *len = sz;
     return Sys::ok();
   }
   if (*len < sizeof v) return Sys::fail(d::ENOMEM_);
   if (!vm::range_in_guest(a[2], sizeof v)) return Sys::fail(d::EFAULT_);
+  memobj::prepare_write(a[2], sizeof v);
   memcpy(reinterpret_cast<void*>(a[2]), &v, sizeof v);
+  memobj::prepare_write(a[3], sizeof(uint64_t));
   *len = sizeof v;
   return Sys::ok();
 }
@@ -442,6 +447,115 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   return Sys::ok();
 }
 
+// NET_RT_DUMP (op == 1) and NET_RT_DUMP2 (op == 7): Darwin arm64 routing table dump
+// (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes). Emits a default IPv4 route
+// via en0 (index 4) when online so SCNetworkReachability and configd see a default path.
+Sys net_rt_dump(int af, int op, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  const NetIfInfo info = net_if_info();
+  std::vector<uint8_t> out;
+  if (info.active && info.ipv4_addr && (af == 0 || af == 2)) {
+    const bool v2 = (op == 7);
+    constexpr size_t kHdrLen = 92;
+    constexpr size_t kMsgLen = kHdrLen + 48;  // DST + GATEWAY + NETMASK (3 x sockaddr_in)
+    out.resize(kMsgLen, 0);
+    uint8_t* m = out.data();
+    uint16_t msglen16 = static_cast<uint16_t>(kMsgLen);
+    memcpy(m + 0, &msglen16, 2);
+    m[2] = 5;                             // RTM_VERSION
+    m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
+    uint16_t idx = 4;                     // en0
+    memcpy(m + 4, &idx, 2);
+    int32_t flags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
+    memcpy(m + 8, &flags, 4);
+    int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
+    memcpy(m + 12, &addrs, 4);
+    if (v2) {
+      int32_t refcnt = 1;
+      memcpy(m + 16, &refcnt, 4);
+    }
+    auto put_sin = [](uint8_t* dst, uint32_t ip) {
+      dst[0] = 16;  // sin_len
+      dst[1] = 2;   // AF_INET
+      memcpy(dst + 4, &ip, 4);
+    };
+    uint32_t gw = (info.ipv4_addr & info.ipv4_mask) | htonl(1);
+    put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
+    put_sin(m + kHdrLen + 16, gw);        // GATEWAY
+    put_sin(m + kHdrLen + 32, 0);         // NETMASK: 0.0.0.0
+  }
+  uint64_t len = out.size();
+  if (oldp) {
+    uint64_t cap = 0;
+    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < len) {
+      if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+      return Sys::fail(d::ENOMEM_);
+    }
+    if (len && !copy_out(oldp, out.data(), len)) return Sys::fail(d::EFAULT_);
+  }
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+// CTL_NET (4) / PF_LINK (18) / NETLINK_GENERIC (0): Darwin arm64 IFMIB
+// (XNU bsd/net/if_mib.h struct ifmibdata with #pragma pack(4) struct if_data64, 180 bytes).
+Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
+  auto write_blob = [&](const void* src, uint64_t len) -> Sys {
+    if (oldp) {
+      uint64_t cap = 0;
+      if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+      if (cap < len) {
+        if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+        return Sys::fail(d::ENOMEM_);
+      }
+      if (!copy_out(oldp, src, len)) return Sys::fail(d::EFAULT_);
+    }
+    if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  };
+  // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
+  if (n == 5 && name[3] == 1 && name[4] == 1) {
+    int32_t ifcount = 4;
+    return write_blob(&ifcount, sizeof ifcount);
+  }
+  const NetIfInfo info = net_if_info();
+  auto append_mib = [&](std::vector<uint8_t>& dst, int idx) {
+    // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
+    constexpr size_t kSize = 180;
+    size_t base = dst.size();
+    dst.resize(base + kSize, 0);
+    uint8_t* p = dst.data() + base;
+    const char* ifn = (idx == 1) ? "lo0" : "en0";
+    memcpy(p, ifn, strlen(ifn));
+    uint32_t flags = (idx == 1) ? 0x8049u : (info.up ? 0x8863u : 0x8822u);
+    memcpy(p + 20, &flags, 4);
+    uint8_t* d = p + 52;
+    d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
+    d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
+    d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
+    uint32_t mtu = (idx == 1) ? 16384u : 1500u;
+    memcpy(d + 8, &mtu, 4);
+    uint64_t baud = (idx == 1) ? 0ull : 866000000ull;
+    memcpy(d + 16, &baud, 8);
+  };
+  if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
+    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
+    std::vector<uint8_t> out;
+    append_mib(out, name[4]);
+    return write_blob(out.data(), out.size());
+  }
+  if (n == 5 && name[3] == 3 && name[4] == 1) {  // IFMIB_IFALLDATA, IFDATA_GENERAL
+    std::vector<uint8_t> out;
+    append_mib(out, 1);
+    append_mib(out, 4);
+    return write_blob(out.data(), out.size());
+  }
+  return Sys::fail(d::ENOENT_);
+}
+
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -456,9 +570,16 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     while (nl && nm[nl - 1] == 0) --nl;
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
-      memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
+      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
       uint64_t l = 4;
-      memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
+      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
+    if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
+      int oid = kLocationOid;
+      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
+      uint64_t l = 4;
+      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     const Entry* e = by_name(nm, nl);
@@ -494,6 +615,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kLocationOid) return location_value(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -509,6 +631,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!e) {
     if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6))
       return net_rt_iflist(name[3], name[4], name[5], a[2], a[3]);
+    if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 1 || name[4] == 7))
+      return net_rt_dump(name[3], name[4], a[2], a[3]);
+    if (n >= 5 && name[0] == 4 && name[1] == 18)
+      return net_if_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet

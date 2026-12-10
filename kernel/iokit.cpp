@@ -481,32 +481,112 @@ bool conforms(const Node& n, const std::string& cls);
 // IOResources, its provider (IONetworkingFamily matches it there).
 void add_network_stack() {
   int resources = -1;
+  int platform = -1;
+  bool have_stack = false;
+  bool have_iface = false;
   uint64_t top = 0;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (g_nodes[i].cls == "IONetworkStack") return;
+    if (g_nodes[i].cls == "IONetworkStack") have_stack = true;
+    if (g_nodes[i].cls == "IONetworkInterface") have_iface = true;
     if (resources < 0 && g_nodes[i].cls == "IOResources") resources = static_cast<int>(i);
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
-  if (resources < 0) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
-  Node n;
-  n.name = n.cls = "IONetworkStack";
-  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
-  n.props.dict = {{"IOClass", str("IONetworkStack")},
-                  {"IOProviderClass", str("IOResources")},
-                  {"IOMatchCategory", str("IONetworkStack")},
-                  {"IOUserClientClass", str("IONetworkStackUserClient")}};
-  n.parent = resources;
-  g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
-  g_nodes.push_back(std::move(n));
+  auto num = [](uint64_t x, uint32_t bits = 64) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = bits;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto bytes = [](const uint8_t* p, size_t n) {
+    Value v;
+    v.t = Value::kData;
+    v.s.assign(reinterpret_cast<const char*>(p), n);
+    return v;
+  };
+  if (!have_stack && resources >= 0) {
+    Node n;
+    n.name = n.cls = "IONetworkStack";
+    n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.props.t = Value::kDict;
+    n.props.dict = {{"IOClass", str("IONetworkStack")},
+                    {"IOProviderClass", str("IOResources")},
+                    {"IOMatchCategory", str("IONetworkStack")},
+                    {"IOUserClientClass", str("IONetworkStackUserClient")}};
+    n.parent = resources;
+    g_nodes[resources].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  }
+  if (!have_iface && platform >= 0) {
+    // configd's SCNetworkInterfaceCreateWithIONetworkInterfaceObject walks up two
+    // IOService parents: interface (IOEthernetInterface "en0") -> controller
+    // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
+    // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
+    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    int bus_idx = static_cast<int>(g_nodes.size());
+    Node bus;
+    bus.name = "idroid-net";
+    bus.cls = "IOService";
+    bus.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    bus.id = ++top;
+    bus.planes = 1;
+    bus.props.t = Value::kDict;
+    bus.props.dict = {{"name", str("ethernet")}};
+    bus.parent = platform;
+    g_nodes[platform].children.push_back(bus_idx);
+    g_nodes.push_back(std::move(bus));
+
+    int ctl_idx = static_cast<int>(g_nodes.size());
+    Node ctl;
+    ctl.name = ctl.cls = "IOEthernetController";
+    ctl.chain = {"IOEthernetController", "IONetworkController", "IOService", "IORegistryEntry", "OSObject"};
+    ctl.id = ++top;
+    ctl.planes = 1;
+    ctl.props.t = Value::kDict;
+    ctl.props.dict = {{"IOClass", str("IOEthernetController")},
+                      {"IOProviderClass", str("IOService")},
+                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOBuiltin", flag(true)}};
+    ctl.parent = bus_idx;
+    g_nodes[bus_idx].children.push_back(ctl_idx);
+    g_nodes.push_back(std::move(ctl));
+
+    int if_idx = static_cast<int>(g_nodes.size());
+    Node iface;
+    iface.name = "en0";
+    iface.cls = "IOEthernetInterface";
+    iface.chain = {"IOEthernetInterface", "IONetworkInterface", "IOService", "IORegistryEntry", "OSObject"};
+    iface.id = ++top;
+    iface.planes = 1;
+    iface.props.t = Value::kDict;
+    iface.props.dict = {{"IOClass", str("IOEthernetInterface")},
+                        {"IOProviderClass", str("IOEthernetController")},
+                        {"BSD Name", str("en0")},
+                        {"IOInterfaceNamePrefix", str("en")},
+                        {"IOInterfaceUnit", num(0)},
+                        {"IOInterfaceType", num(6)},
+                        {"IOBuiltin", flag(true)},
+                        {"IOPrimaryInterface", flag(true)},
+                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+    iface.parent = ctl_idx;
+    g_nodes[ctl_idx].children.push_back(if_idx);
+    g_nodes.push_back(std::move(iface));
+  }
 }
 
 void load() {
