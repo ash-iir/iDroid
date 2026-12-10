@@ -46,6 +46,8 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
+bool net_route_write(int fd, uint64_t buf, size_t len, Sys* out);
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -892,6 +894,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_write: case B_write_nocancel: {
+      {
+        Sys route_res;
+        if (net_route_write(static_cast<int>(a[0]), a[1], a[2], &route_res))
+          return route_res;
+      }
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -1100,6 +1107,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
       if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
         return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
+      }
+      {
+        Sys net_res;
+        if (net_ioctl(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &net_res))
+          return net_res;
       }
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter

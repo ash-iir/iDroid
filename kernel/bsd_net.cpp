@@ -13,16 +13,18 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <mutex>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "proc.h"
 #include "sensors.h"
 #include "signals.h"
 #include "trap.h"
@@ -39,6 +41,29 @@ Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast
 
 constexpr uint32_t kInterfaceIndex = 4;
 constexpr int kIpOutIf = 0x25e0;
+
+struct RouteSocket {
+  int guest_fd;
+  int write_fd;
+};
+
+pthread_mutex_t g_route_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<RouteSocket> g_route_sockets;
+
+Sys open_route_socket() {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) return Sys::fail(d::err(errno));
+  int write_fd = fcntl(pair[1], F_DUPFD_CLOEXEC, 940);
+  close(pair[1]);
+  if (write_fd < 0) {
+    close(pair[0]);
+    return Sys::fail(d::EMFILE_);
+  }
+  pthread_mutex_lock(&g_route_lock);
+  g_route_sockets.push_back(RouteSocket{pair[0], write_fd});
+  pthread_mutex_unlock(&g_route_lock);
+  return Sys::ok(pair[0]);
+}
 
 // Tracks inert PF_SYSTEM control socketpairs so blocking sends cannot hang if their
 // unread peer buffer fills.
@@ -185,6 +210,8 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
+  // PF_ROUTE (AF_ROUTE): loopback-echoing routing socket for configd / mDNSResponder.
+  if (domain == 17) return open_route_socket();
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
   if (domain == 32 && protocol == 1) {
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -565,8 +592,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   return host(getsockopt(fd, level, opt, gp<void>(a[3]), len));
 }
 
-// A UDP connect selects a route without sending any packets.
-bool ipv4_route() {
+// A UDP connect selects a route without sending any packets, also revealing the active source IPv4.
+bool probe_host_ipv4(uint32_t* addr_be) {
   int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
   sockaddr_in dst{};
@@ -574,9 +601,19 @@ bool ipv4_route() {
   dst.sin_port = htons(80);
   dst.sin_addr.s_addr = htonl(0xc0000201);
   bool ok = connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof dst) == 0;
+  if (ok && addr_be) {
+    sockaddr_in local{};
+    socklen_t len = sizeof local;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.sin_family == AF_INET)
+      *addr_be = local.sin_addr.s_addr;
+    else
+      *addr_be = 0;
+  }
   close(fd);
   return ok;
 }
+
+bool ipv4_route() { return probe_host_ipv4(nullptr); }
 
 // Whether the guest is online: what the app says of Android's default network (the battery
 // link, kernel/sensors.h) where it has said, else whether the host has an IPv4 route. A
@@ -714,7 +751,298 @@ Sys necp_action(const uint64_t* a) {
 }
 }  // namespace
 
-void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+void net_fd_closed(int fd) {
+  set_inert_ctl(fd, false);
+  pthread_mutex_lock(&g_route_lock);
+  std::erase_if(g_route_sockets, [&](const RouteSocket& s) {
+    if (s.guest_fd != fd) return false;
+    close(s.write_fd);
+    return true;
+  });
+  pthread_mutex_unlock(&g_route_lock);
+}
+
+void net_before_fork() { pthread_mutex_lock(&g_route_lock); }
+
+void net_after_fork(bool child) {
+  if (child) {
+    for (const auto& s : g_route_sockets) close(s.write_fd);
+    g_route_sockets.clear();
+  }
+  pthread_mutex_unlock(&g_route_lock);
+}
+
+struct NetIfInfo {
+  bool up;
+  bool active;
+  uint32_t ipv4_addr;  // network byte order
+  uint32_t ipv4_mask;  // network byte order
+};
+
+NetIfInfo net_if_info() {
+  NetIfInfo info{};
+  info.up = online();
+  if (!info.up) return info;
+  uint32_t addr = 0;
+  if (probe_host_ipv4(&addr) && addr != 0) {
+    info.active = true;
+    info.ipv4_addr = addr;
+    info.ipv4_mask = htonl(0xffffff00u);
+  }
+  return info;
+}
+
+bool net_route_write(int fd, uint64_t buf, size_t len, Sys* out) {
+  int write_fd = -1;
+  pthread_mutex_lock(&g_route_lock);
+  for (const auto& s : g_route_sockets) {
+    if (s.guest_fd == fd) {
+      write_fd = s.write_fd;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_route_lock);
+  if (write_fd < 0) return false;
+  if (len == 0) {
+    *out = Sys::ok(0);
+    return true;
+  }
+  if (!buf || !vm::range_in_guest(buf, len)) {
+    *out = Sys::fail(d::EFAULT_);
+    return true;
+  }
+  std::vector<uint8_t> pkt(len);
+  memcpy(pkt.data(), gp<void>(buf), len);
+  if (len >= 24) {
+    // rt_msghdr: rtm_flags at +8, rtm_pid at +16, rtm_errno at +24 (when len >= 28).
+    int32_t flags = 0;
+    memcpy(&flags, pkt.data() + 8, 4);
+    flags |= 0x40;  // RTF_DONE
+    memcpy(pkt.data() + 8, &flags, 4);
+    int32_t pid = proc::self_pid();
+    memcpy(pkt.data() + 16, &pid, 4);
+    if (len >= 28) {
+      int32_t zero = 0;
+      memcpy(pkt.data() + 24, &zero, 4);
+    }
+  }
+  send(write_fd, pkt.data(), pkt.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+  *out = Sys::ok(len);
+  return true;
+}
+
+bool net_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
+  if ((cmd & 0xff00u) != ('i' << 8)) return false;
+  const NetIfInfo info = net_if_info();
+
+  switch (cmd) {
+    case 0xc0206911u: {  // SIOCGIFFLAGS
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      int16_t flags = 0;
+      if (!strcmp(ifn, "en0"))
+        flags = static_cast<int16_t>(info.up ? 0x8863 : 0x8822);  // UP|BROADCAST|RUNNING|SIMPLEX|MULTICAST
+      else if (!strcmp(ifn, "lo0"))
+        flags = static_cast<int16_t>(0x8049);  // UP|LOOPBACK|RUNNING|MULTICAST
+      else { *out = Sys::fail(d::ENXIO_); return true; }
+      memobj::prepare_write(arg + 16, sizeof flags);
+      memcpy(gp<uint8_t>(arg) + 16, &flags, sizeof flags);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0x80206910u:  // SIOCSIFFLAGS
+    case 0x80206919u:  // SIOCDIFADDR
+    case 0x8040691au:  // SIOCAIFADDR
+    case 0x8080691au:  // SIOCAIFADDR_IN6
+      *out = Sys::ok();
+      return true;
+    case 0xc0206921u:  // SIOCGIFADDR
+    case 0xc0206922u:  // SIOCGIFDSTADDR
+    case 0xc0206923u:  // SIOCGIFBRDADDR
+    case 0xc0206925u: {  // SIOCGIFNETMASK
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      uint32_t ip = 0, mask = 0;
+      if (!strcmp(ifn, "lo0")) {
+        ip = htonl(0x7f000001u);
+        mask = htonl(0xff000000u);
+      } else if (!strcmp(ifn, "en0")) {
+        if (!info.active || !info.ipv4_addr) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+        ip = info.ipv4_addr;
+        mask = info.ipv4_mask;
+      } else {
+        *out = Sys::fail(d::ENXIO_);
+        return true;
+      }
+      uint32_t val = (cmd == 0xc0206925u) ? mask : (cmd == 0xc0206923u) ? (ip | ~mask) : ip;
+      uint8_t sa[16] = {};
+      sa[0] = 16;  // sin_len
+      sa[1] = 2;   // AF_INET
+      memcpy(sa + 4, &val, 4);
+      memobj::prepare_write(arg + 16, sizeof sa);
+      memcpy(gp<uint8_t>(arg) + 16, sa, sizeof sa);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc0206933u: {  // SIOCGIFMTU
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      int32_t mtu = !strcmp(ifn, "lo0") ? 16384 : !strcmp(ifn, "en0") ? 1500 : 0;
+      if (!mtu) { *out = Sys::fail(d::ENXIO_); return true; }
+      memobj::prepare_write(arg + 16, sizeof mtu);
+      memcpy(gp<uint8_t>(arg) + 16, &mtu, sizeof mtu);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc0206944u: {  // SIOCGIFDEVMTU
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      int32_t mtu = !strcmp(ifn, "lo0") ? 16384 : !strcmp(ifn, "en0") ? 1500 : 0;
+      if (!mtu) { *out = Sys::fail(d::ENXIO_); return true; }
+      int32_t devmtu[3] = {mtu, 68, mtu};
+      memobj::prepare_write(arg + 16, sizeof devmtu);
+      memcpy(gp<uint8_t>(arg) + 16, devmtu, sizeof devmtu);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc020695bu: {  // SIOCGIFCAP
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      int32_t caps[2] = {0, 0};
+      memobj::prepare_write(arg + 16, sizeof caps);
+      memcpy(gp<uint8_t>(arg) + 16, caps, sizeof caps);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc020698au: {  // SIOCGIFEFLAGS (uint64_t ifr_eflags)
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      uint64_t ef = 0;
+      memobj::prepare_write(arg + 16, sizeof ef);
+      memcpy(gp<uint8_t>(arg) + 16, &ef, sizeof ef);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02069a0u: {  // SIOCGIFEXPENSIVE (uint32_t ifr_expensive = 0)
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") && strcmp(ifn, "lo0")) { *out = Sys::fail(d::ENXIO_); return true; }
+      uint32_t exp = 0;
+      memobj::prepare_write(arg + 16, sizeof exp);
+      memcpy(gp<uint8_t>(arg) + 16, &exp, sizeof exp);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc020699fu: {  // SIOCGIFTYPE: {ift_type, ift_family, ift_subfamily}
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      uint32_t t[3] = {};
+      if (!strcmp(ifn, "en0")) {
+        t[0] = 6u;  // IFT_ETHER
+        t[1] = 2u;  // IFRTYPE_FAMILY_ETHERNET
+        t[2] = 3u;  // IFRTYPE_SUBFAMILY_WIFI
+      } else if (!strcmp(ifn, "lo0")) {
+        t[0] = 24u;  // IFT_LOOP
+        t[1] = 1u;   // IFRTYPE_FAMILY_LOOPBACK
+        t[2] = 0u;   // IFRTYPE_SUBFAMILY_ANY
+      } else {
+        *out = Sys::fail(d::ENXIO_);
+        return true;
+      }
+      memobj::prepare_write(arg + 16, sizeof t);
+      memcpy(gp<uint8_t>(arg) + 16, t, sizeof t);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02069adu: {  // SIOCGIFFUNCTIONALTYPE (matches NECP functional type 3 = Wi-Fi infra)
+      if (!arg || !vm::range_in_guest(arg, 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      uint32_t ft = !strcmp(ifn, "en0") ? 3u : !strcmp(ifn, "lo0") ? 1u : 0u;
+      if (!ft) { *out = Sys::fail(d::ENXIO_); return true; }
+      memobj::prepare_write(arg + 16, sizeof ft);
+      memcpy(gp<uint8_t>(arg) + 16, &ft, sizeof ft);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc02c6938u:   // SIOCGIFMEDIA (struct ifmediareq, 44 bytes packed(4))
+    case 0xc02c6948u: { // SIOCGIFXMEDIA
+      if (!arg || !vm::range_in_guest(arg, 44)) { *out = Sys::fail(d::EFAULT_); return true; }
+      char ifn[17] = {};
+      memcpy(ifn, gp<void>(arg), 16);
+      if (strcmp(ifn, "en0") != 0) { *out = Sys::fail(d::ENXIO_); return true; }
+      auto* p = gp<uint8_t>(arg);
+      int32_t media = 0x80;  // IFM_IEEE80211 | IFM_AUTO
+      int32_t mask = 0;
+      int32_t status = info.active ? 0x3 : 0x1;  // IFM_AVALID [| IFM_ACTIVE]
+      int32_t active = info.active ? 0x80 : 0;
+      int32_t count = 0;
+      uint64_t ulist = 0;
+      memcpy(&count, p + 32, 4);
+      memcpy(&ulist, p + 36, 8);
+      if (count > 0 && ulist) {
+        if (!vm::range_in_guest(ulist, 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        memobj::prepare_write(ulist, 4);
+        memcpy(gp<void>(ulist), &media, 4);
+      }
+      count = 1;
+      memobj::prepare_write(arg + 16, 20);
+      memcpy(p + 16, &media, 4);
+      memcpy(p + 20, &mask, 4);
+      memcpy(p + 24, &status, 4);
+      memcpy(p + 28, &active, 4);
+      memcpy(p + 32, &count, 4);
+      *out = Sys::ok();
+      return true;
+    }
+    case 0xc0106924u: {  // SIOCGIFCONF (struct ifconf: int ifc_len, uint32_t pad, caddr_t ifcu_buf)
+      if (!arg || !vm::range_in_guest(arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
+      struct DarwinIfConf {
+        int32_t len;
+        uint32_t pad;
+        uint64_t buf;
+      } ifc{};
+      memcpy(&ifc, gp<void>(arg), sizeof ifc);
+      std::vector<uint8_t> recs;
+      auto push_v4 = [&](const char* name, uint32_t ip_be) {
+        size_t base = recs.size();
+        recs.resize(base + 32, 0);
+        memcpy(recs.data() + base, name, strlen(name));
+        recs[base + 16] = 16;  // sin_len
+        recs[base + 17] = 2;   // AF_INET
+        memcpy(recs.data() + base + 20, &ip_be, 4);
+      };
+      push_v4("lo0", htonl(0x7f000001u));
+      if (info.active && info.ipv4_addr) push_v4("en0", info.ipv4_addr);
+      int32_t written = static_cast<int32_t>(recs.size());
+      if (ifc.buf) {
+        if (ifc.len < 0) { *out = Sys::fail(d::EINVAL_); return true; }
+        written = std::min<int32_t>(ifc.len, static_cast<int32_t>(recs.size()));
+        if (written > 0) {
+          if (!vm::range_in_guest(ifc.buf, written)) { *out = Sys::fail(d::EFAULT_); return true; }
+          memobj::prepare_write(ifc.buf, written);
+          memcpy(gp<void>(ifc.buf), recs.data(), written);
+        }
+      }
+      memobj::prepare_write(arg, 4);
+      memcpy(gp<void>(arg), &written, 4);
+      *out = Sys::ok();
+      return true;
+    }
+    default:
+      return false;
+  }
+}
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.
