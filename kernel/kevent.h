@@ -37,6 +37,11 @@ void workq_apply(uint64_t changes, int nchanges);
 // Whether the workqueue kqueue has deliverable events (a worker should be requested).
 bool workq_pending(bool manager);
 
+// This process watches other processes (an EVFILT_PROC knote, or it made a child whose
+// death without notice it must find): its proc thread starts following the shared
+// process-events word.
+void proc_watch_start();
+
 // Logs this process's last delivered events and recent changes (for crash reports).
 void dump_recent();
 

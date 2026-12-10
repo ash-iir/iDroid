@@ -2,6 +2,7 @@
 
 #include <linux/futex.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -37,7 +38,14 @@ struct Start {
   uint32_t port;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
+  uint32_t qos = 0;           // bsdthread_create: the QoS class pthread_create asked for
 };
+// The QoS class a workqueue upcall's flags carry (WQ_FLAG_THREAD_PRIO_QOS | class).
+uint32_t qos_of_upcall(uint64_t flags) {
+  if (!(flags & 0x00004000)) return 0;
+  uint32_t q = static_cast<uint32_t>(flags & 0xfff);
+  return q <= 6 ? q : 0;
+}
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 
@@ -53,13 +61,14 @@ void* host_thread_main(void* arg) {
   };
   if (s.worker) {
     // A new workqueue thread: build its upcall here, where waiting is allowed.
-    bool first = true;
+    th->worker = s.worker;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
       park_until_request(s.worker);
-      first = false;
       s.kevent_flags = 0;
     }
-    (void)first;
+    apply_qos(th, qos_of_upcall(s.regs.x[4]));
+  } else {
+    apply_qos(th, s.qos);
   }
   th->tsd = s.regs.x18;
   set_port_slot(s.regs);
@@ -254,10 +263,16 @@ void start_worker(const Request& rq) {
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", w->port, rq.upcall_flags);
 }
 
-Worker* worker_of(uint32_t port) {
+// The worker a thread is (its block records it when it starts): no walk of every worker
+// under g_wq_lock at each work item's return.
+Worker* worker_of(ThreadHost* th) {
+  if (th && th->worker) return static_cast<Worker*>(th->worker);
   Hold h(g_wq_lock);
   for (int i = 0; i < g_nworkers; ++i)
-    if (g_workers[i]->port == port) return g_workers[i];
+    if (th && g_workers[i]->port == th->thread_port) {
+      th->worker = g_workers[i];
+      return g_workers[i];
+    }
   return nullptr;
 }
 
@@ -301,13 +316,15 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
   m.pc = r.pc;
   c.th->tsd = r.x18;
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = c.th->thread_port;
+  // The request's QoS is the thread's now (XNU sets it when it binds the request).
+  apply_qos(c.th, qos_of_upcall(r.x[4]));
 }
 
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
 void park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_thread, bool workloop = false) {
-  Worker* w = worker_of(c.th->thread_port);
+  Worker* w = worker_of(c.th);
   if (!w) fatal("workqueue: unknown worker %#x", c.th->thread_port);
   GuestRegs r;
   if (workloop) {
@@ -356,6 +373,8 @@ void workloop_request(uint64_t id, int32_t qos) {
 
 void reset_after_fork() {
   new (&g_wq_lock) Lock();
+  // The thread that forked may have been a worker of the parent's workqueue.
+  if (ThreadHost* th = current_thread()) th->worker = nullptr;
   g_idle = nullptr;
   g_nworkers = 0;
   g_constrained = 0;
@@ -380,8 +399,9 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-void spawn(const GuestRegs& r, uint32_t port) {
+void spawn(const GuestRegs& r, uint32_t port, uint32_t qos) {
   auto* s = new Start{r, port};
+  s->qos = qos;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -397,6 +417,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   if (!(flags & 0x01000000)) return trap::Sys::fail(darwin::EINVAL_);  // PTHREAD_START_CUSTOM
   flags &= ~0x20000000u;                                               // SUSPENDED
   flags |= 0x10000000;                                                 // TSD_BASE_SET
+  uint32_t qos = (flags & 0x08000000) ? qos_of_priority(flags & 0x00ffffff) : 0;  // PTHREAD_START_QOSCLASS
   uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
@@ -411,7 +432,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   // The port is in the new thread's TSD before the call returns: pthread_join reads it
   // to tell a running thread from an exited one.
   *reinterpret_cast<uint32_t*>(r.x18 + g_reg.mach_thread_self_offset) = port;
-  spawn(r, port);
+  spawn(r, port, qos);
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
   return trap::Sys::ok(a[3]);
@@ -468,5 +489,100 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
       return trap::Sys::fail(darwin::ENOTSUP_);
   }
 }
+
+// ---- scheduling ---------------------------------------------------------------------
+
+namespace {
+
+// nice by QoS class: unspecified, MAINTENANCE, BACKGROUND, UTILITY, DEFAULT,
+// USER_INITIATED, USER_INTERACTIVE. Kept moderate both ways: the host's own frame threads
+// (the panel, the GPU host) run at 0 and must not be starved by the guest, and a demoted
+// thread can hold a lock a frame waits for (QoS overrides lift it, see qos_override).
+constexpr int kNiceByQos[7] = {0, 10, 5, 2, 0, -2, -4};
+constexpr int kNiceRt = -6;      // time-constraint threads (render server, display link, audio)
+constexpr int kNiceUiBase = -4;  // a display process's main thread and kernel helper threads
+std::atomic<int> g_proc_nice{0};
+std::atomic<bool> g_no_boost{false};
+bool g_ui = false;
+
+void set_nice(ThreadHost* th, int nice, bool force = false) {
+  if (nice < 0 && g_no_boost.load(std::memory_order_relaxed)) nice = 0;
+  if (th && !force && th->prio_set && th->prio_nice == nice) return;
+  int tid = th ? th->host_tid : static_cast<int>(gettid());
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice) != 0) {
+    int e = errno;
+    if (nice >= 0 || (e != EACCES && e != EPERM)) return;
+    // RLIMIT_NICE does not let this process raise priorities: QoS only lowers them.
+    if (!g_no_boost.exchange(true)) logf("ikernel: sched: priority boosts not permitted (errno %d)", e);
+    nice = 0;
+    if (th && th->prio_set && th->prio_nice == 0) return;
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 0) != 0) return;
+  }
+  if (th) {
+    th->prio_nice = nice;
+    th->prio_set = 1;
+  }
+}
+
+int nice_for(const ThreadHost* th, uint32_t qos) {
+  int n = kNiceByQos[qos <= 6 ? qos : 0];
+  if (th && th->prio_rt && n > kNiceRt) n = kNiceRt;
+  if (g_ui && th && th->host_tid == getpid() && n > kNiceUiBase) n = kNiceUiBase;
+  return n;
+}
+
+}  // namespace
+
+uint32_t qos_of_priority(uint64_t pp) {
+  uint32_t bits = static_cast<uint32_t>((pp >> 8) & 0x3fff);
+  if (!bits) return 0;
+  uint32_t q = static_cast<uint32_t>(__builtin_ctz(bits)) + 1;
+  return q <= 6 ? q : 0;
+}
+
+void apply_qos(ThreadHost* th, uint32_t qos) {
+  if (th) th->prio_qos = static_cast<int32_t>(qos);
+  set_nice(th, nice_for(th, qos));
+}
+
+void set_time_constraint(ThreadHost* th, bool on) {
+  if (!th) return;
+  th->prio_rt = on;
+  set_nice(th, nice_for(th, static_cast<uint32_t>(th->prio_qos)));
+}
+
+void set_darwin_bg(ThreadHost* th, bool bg) {
+  if (bg) set_nice(th, kNiceByQos[1]);
+  else set_nice(th, nice_for(th, th ? static_cast<uint32_t>(th->prio_qos) : 0));
+}
+
+void qos_override(ThreadHost* th, uint64_t pp) {
+  // A thread something of higher QoS waits for (dispatch_sync onto its queue, a lock it
+  // holds that libdispatch knows of) runs at least at that QoS until the override ends.
+  if (!th) return;
+  int n = nice_for(th, qos_of_priority(pp));
+  if (!th->prio_set || n < th->prio_nice) set_nice(th, n);
+}
+
+void qos_override_end(ThreadHost* th) {
+  if (th) set_nice(th, nice_for(th, static_cast<uint32_t>(th->prio_qos)));
+}
+
+void helper_priority() { set_nice(nullptr, g_proc_nice.load(std::memory_order_relaxed)); }
+
+void program_priority(const char* base, ThreadHost* th) {
+  g_ui = base && (strcmp(base, "backboardd") == 0 || strcmp(base, "SpringBoard") == 0);
+  g_proc_nice.store(g_ui ? kNiceUiBase : 0, std::memory_order_relaxed);
+  // The thread that execs is the new program's main thread; a fork left it at the nice of
+  // the thread that forked.
+  if (th) {
+    th->prio_rt = 0;
+    th->prio_qos = 0;
+    th->worker = nullptr;
+  }
+  set_nice(th, nice_for(th, 0), true);
+}
+
+bool ui_process() { return g_ui; }
 
 }  // namespace idroid::threads

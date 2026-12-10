@@ -26,6 +26,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -39,13 +40,32 @@ namespace {
 thread_local ThreadHost* g_tls_th = nullptr;
 }  // namespace
 
+namespace {
+// A new host thread inherits its creator's nice value, which by now follows the creator's
+// QoS (a background worker that arms the first timer would leave the process's timer
+// thread in the background): each starts at the process's own priority instead, and a
+// guest thread then takes its QoS's (threads::apply_qos).
+struct HostStart {
+  void* (*main)(void*);
+  void* arg;
+};
+void* host_start(void* p) {
+  HostStart s = *static_cast<HostStart*>(p);
+  delete static_cast<HostStart*>(p);
+  threads::helper_priority();
+  return s.main(s.arg);
+}
+}  // namespace
+
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   sigset_t set, old;
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   pthread_sigmask(SIG_BLOCK, &set, &old);
-  int r = pthread_create(t, attr, main, arg);
+  auto* hs = new HostStart{main, arg};
+  int r = pthread_create(t, attr, host_start, hs);
+  if (r != 0) delete hs;
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return r;
 }
@@ -189,6 +209,8 @@ int thread_suspend_port(uint32_t port) {
   return 5;  // KERN_FAILURE
 }
 
+ThreadHost* thread_of_port(uint32_t port) { return live_find(port); }
+
 int thread_resume_port(uint32_t port) {
   ThreadHost* th = live_find(port);
   if (!th) return 4;
@@ -297,6 +319,11 @@ ThreadHost* thread_prepare() {
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
+  th->prio_set = 0;
+  th->prio_nice = 0;
+  th->prio_rt = 0;
+  th->prio_qos = 0;
+  th->worker = nullptr;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};

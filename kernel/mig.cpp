@@ -621,6 +621,28 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_mach_vm_read_overwrite: {
+      // (address, size, data) -> outsize: copy the target task's [address, +size) into the
+      // caller's buffer at data. Programs use it as a read that cannot fault (probing a
+      // pointer, walking another task's or their own memory); it was answered MIG_BAD_ID,
+      // which callers take as "unreadable" and retry or give up on.
+      uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), data = arg<uint64_t>(rq, 16);
+      int32_t hp = proc::host_pid_of(ipc::pid_of_task(static_cast<int>(rq.kobj_data)));
+      if (hp < 0 || !vm::range_in_guest(data, size)) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      uint64_t done = 0;
+      if (size) {
+        memobj::prepare_write(data, size);  // a CoW snapshot under the buffer becomes writable
+        struct iovec l{reinterpret_cast<void*>(data), size}, rm{reinterpret_cast<void*>(addr), size};
+        ssize_t got = process_vm_readv(hp, &l, 1, &rm, 1, 0);
+        if (got != static_cast<ssize_t>(size)) {
+          n = r.simple(1);  // KERN_INVALID_ADDRESS (XNU: the whole range or nothing)
+          return 0;
+        }
+        done = size;
+      }
+      n = r.simple(KERN_SUCCESS, &done, 8);
+      return 0;
+    }
     case gen::MIG_mach_port_get_context_from_user: {
       // (name) -> context (this task's own ports)
       uint64_t ctx = 0;
@@ -700,9 +722,30 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
+    case gen::MIG_thread_policy_set: {
+      // (flavor, policy_info[], count). THREAD_TIME_CONSTRAINT_POLICY (2) and its
+      // _WITH_PRIORITY form (10) are how Core Animation's render server, display-link and
+      // audio I/O threads ask to run first: they get the real-time floor of nice values
+      // (Linux real-time classes are not open to an app). The rest stay hints.
+      uint32_t flavor = rq.data && rq.size >= 24 + 8 + 4 ? arg<uint32_t>(rq, 0) : 0;
+      if (flavor == 2 || flavor == 10) threads::set_time_constraint(thread_of_port(rq.remote), true);
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
+    case gen::MIG_thread_policy: {
+      // (policy, base[], count, set_limit): pthread_setschedparam. A fixed-priority policy
+      // (POLICY_RR 2, POLICY_FIFO 4) or a timeshare base priority at or above the
+      // user-interactive band (47) asks for the same as a time constraint.
+      if (rq.data && rq.size >= 24 + 8 + 12) {
+        uint32_t policy = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
+        int32_t base = count ? arg<int32_t>(rq, 8) : 0;
+        if (policy == 2 || policy == 4 || (policy == 1 && base >= 47))
+          threads::set_time_constraint(thread_of_port(rq.remote), true);
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_thread_policy_set:
-    case gen::MIG_thread_policy:
     case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;

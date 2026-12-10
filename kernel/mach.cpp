@@ -250,7 +250,21 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       ipc::semaphore_signal(static_cast<uint32_t>(a[1]), false);
       return ipc::semaphore_wait(static_cast<uint32_t>(a[0]),
                                      static_cast<int64_t>(static_cast<uint32_t>(a[2])) * 1000000000 + static_cast<uint32_t>(a[3]));
-    case M_swtch_pri: case M_swtch: case M_thread_switch:
+    case M_thread_switch: {
+      // (thread, option, option_time ms). SWITCH_OPTION_WAIT (2) and OSLOCK_WAIT (5) block
+      // for the time, as XNU does; a sched_yield in their place returned at once and left
+      // the caller's back-off loop spinning on a CPU. The others yield.
+      uint32_t option = static_cast<uint32_t>(a[1]), ms = static_cast<uint32_t>(a[2]);
+      if ((option == 2 || option == 5) && ms) {
+        if (ms > 1000) ms = 1000;
+        struct timespec ts = {static_cast<time_t>(ms / 1000), static_cast<long>(ms % 1000) * 1000000};
+        nanosleep(&ts, nullptr);
+      } else {
+        sched_yield();
+      }
+      return KERN_SUCCESS;
+    }
+    case M_swtch_pri: case M_swtch:
       sched_yield();
       return KERN_SUCCESS;
     case M_pid_for_task: {

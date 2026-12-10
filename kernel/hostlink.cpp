@@ -61,47 +61,56 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-// Reads the client's input until it closes the connection.
+// Reads the client's input until it closes the connection. Whatever has arrived is taken in
+// one read and handled packet by packet (a move's batched samples come together, a time with
+// its touch), so a burst costs one wakeup, not two reads a packet.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
-  uint8_t pkt[20];
+  constexpr size_t kPacket = 20;
+  uint8_t buf[kPacket * 64];
   size_t have = 0;
   uint64_t at = 0;  // when the client's touches happened, as it last said
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
+  bool bad = false;
+  while (!bad) {
+    ssize_t r = recv(fd, buf + have, sizeof buf - have, 0);
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
     have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
-    uint32_t magic, w[4];
-    memcpy(&magic, pkt, 4);
-    memcpy(w, pkt + 4, 16);
-    Input in{};
-    if (magic == kTouchMagic) {
-      in.kind = Input::kTouch;
-      in.a = w[0];
-      in.b = w[1];
-      memcpy(&in.x, &w[2], 4);
-      memcpy(&in.y, &w[3], 4);
-      in.time_ns = at;
-    } else if (magic == kTimeMagic) {
-      memcpy(&at, &w[0], 8);
-      continue;
-    } else if (magic == kKeyMagic) {
-      in.kind = Input::kKey;
-      in.a = w[0] << 16 | (w[1] & 0xffff);
-      in.b = w[2];
-    } else if (magic == kNoPicturesMagic) {
-      pthread_mutex_lock(&g_lock);
-      client->host_shown = w[0] == 0;
-      pthread_mutex_unlock(&g_lock);
-      continue;
-    } else {
-      break;
+    size_t used = 0;
+    for (; have - used >= kPacket; used += kPacket) {
+      const uint8_t* pkt = buf + used;
+      uint32_t magic, w[4];
+      memcpy(&magic, pkt, 4);
+      memcpy(w, pkt + 4, 16);
+      Input in{};
+      if (magic == kTouchMagic) {
+        in.kind = Input::kTouch;
+        in.a = w[0];
+        in.b = w[1];
+        memcpy(&in.x, &w[2], 4);
+        memcpy(&in.y, &w[3], 4);
+        in.time_ns = at;
+      } else if (magic == kTimeMagic) {
+        memcpy(&at, &w[0], 8);
+        continue;
+      } else if (magic == kKeyMagic) {
+        in.kind = Input::kKey;
+        in.a = w[0] << 16 | (w[1] & 0xffff);
+        in.b = w[2];
+      } else if (magic == kNoPicturesMagic) {
+        pthread_mutex_lock(&g_lock);
+        client->host_shown = w[0] == 0;
+        pthread_mutex_unlock(&g_lock);
+        continue;
+      } else {
+        bad = true;
+        break;
+      }
+      if (InputSink sink = g_sink.load()) sink(in);
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    if (used && used < have) memmove(buf, buf + used, have - used);
+    have -= used;
   }
   pthread_mutex_lock(&g_lock);
   client->gone = true;

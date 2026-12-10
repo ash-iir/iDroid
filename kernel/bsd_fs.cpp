@@ -28,6 +28,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -1005,7 +1006,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority: *out = Sys::ok(); return true;
+    case B_setpriority:
+      // (which, who, prio). PRIO_DARWIN_THREAD (3) on the calling thread (who 0):
+      // PRIO_DARWIN_BG (0x1000) puts it into the background band, 0 takes it out.
+      // Process nice values and the other Darwin classes stay hints.
+      if (a[0] == 3 && a[1] == 0) threads::set_darwin_bg(c.th, (a[2] & 0x1000) != 0);
+      *out = Sys::ok();
+      return true;
     case B_mount: case B_unmount:
       ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
       *out = Sys::ok();

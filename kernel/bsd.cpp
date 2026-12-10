@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <new>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -26,6 +27,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "lock.h"
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -538,12 +540,12 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+// A futex lock, not a sched_yield spin: a thread preempted while holding it (the table walk
+// is not short) left every other locker of the process spinning through the scheduler.
+Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -758,22 +760,26 @@ struct UlockWaiters {
   uint64_t addr;
   int32_t n;
 };
-constexpr int kUlockSlots = 512;
+// Open addressing by the lock's address: a slot keeps its address once used (addr 0 is
+// a slot never used, where a search ends), so an address with waiters is always found
+// before the first never-used slot of its probe sequence. A contended wait looks at a
+// slot or two instead of all of them, twice.
+constexpr int kUlockSlots = 512;  // power of 2
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+Lock g_ulock_waiters_lock;
 
 }  // namespace
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  new (&g_rw_lock) Lock();
 }
 
 namespace {
@@ -799,37 +805,42 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
+uint32_t ulock_hash(uint64_t addr) {
+  uint64_t h = (addr >> 2) * 0x9E3779B97F4A7C15ull;
+  return static_cast<uint32_t>(h >> 40) & (kUlockSlots - 1);
 }
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
+
+// The slot of `addr` (with or without waiters now), else the first reusable one on its
+// probe sequence; null when the table is full of other addresses with waiters.
+UlockWaiters* ulock_slot(uint64_t addr, bool insert) {
+  UlockWaiters* reuse = nullptr;
+  uint32_t i = ulock_hash(addr);
+  for (int probe = 0; probe < kUlockSlots; ++probe, i = (i + 1) & (kUlockSlots - 1)) {
+    UlockWaiters& w = g_ulock_waiters[i];
+    if (w.addr == addr) return &w;
+    if (w.addr == 0) {
+      if (!insert) return nullptr;
+      return reuse ? reuse : &w;
+    }
+    if (!reuse && w.n == 0) reuse = &w;
+  }
+  return insert ? reuse : nullptr;
+}
 
 void ulock_waiter_enter(uint64_t addr) {
-  ulock_waiters_lock();
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
-  ulock_waiters_unlock();
+  Hold h(g_ulock_waiters_lock);
+  UlockWaiters* w = ulock_slot(addr, true);
+  if (!w) return;  // full: this waiter is not counted (as before)
+  if (w->addr != addr) *w = {addr, 0};
+  ++w->n;
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
-  ulock_waiters_lock();
-  int left = 0;
-  for (auto& w : g_ulock_waiters)
-    if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
-    }
-  ulock_waiters_unlock();
-  return left;
+  Hold h(g_ulock_waiters_lock);
+  UlockWaiters* w = ulock_slot(addr, false);
+  if (!w || w->n <= 0) return 0;
+  return --w->n;
 }
 
 Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_ns) {
@@ -1384,7 +1395,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // given the legacy class when it registers (qos_class_main() is then
         // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
         // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        // The display's own processes (backboardd, SpringBoard) are known by name: their
+        // main thread is user-interactive, as XNU makes it.
+        uint64_t main_qos = 1u << (8 + (threads::ui_process() ? 6 : 4) - 1) | 0xff, hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
@@ -1405,7 +1418,30 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_bsdthread_terminate: return threads::bsdthread_terminate(c, a);
     case B_workq_open: return Sys::ok();
     case B_workq_kernreturn: return threads::workq_kernreturn(c, a);
-    case B_bsdthread_ctl: return Sys::ok();
+    case B_bsdthread_ctl: {
+      // (cmd, arg1, arg2, arg3). Only what moves a thread's priority is acted on; the rest
+      // succeeds as before.
+      switch (static_cast<uint32_t>(a[0])) {
+        case 0x100:  // SET_SELF(priority, voucher, flags): _PTHREAD_SET_SELF_QOS_FLAG 0x1
+          if (a[3] & 0x1) threads::apply_qos(c.th, threads::qos_of_priority(a[1]));
+          break;
+        case 0x40:   // QOS_OVERRIDE_START(kport, priority, resource)
+        case 0x400:  // QOS_OVERRIDE_DISPATCH(kport, priority, ulock_addr)
+        case 0x401:  // QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD(kport, priority, resource)
+          threads::qos_override(thread_of_port(static_cast<uint32_t>(a[1])), a[2]);
+          break;
+        case 0x80:  // QOS_OVERRIDE_END(kport, resource)
+          threads::qos_override_end(thread_of_port(static_cast<uint32_t>(a[1])));
+          break;
+        case 0x200:  // QOS_OVERRIDE_RESET (the calling thread)
+        case 0x402:  // QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET
+          threads::qos_override_end(c.th);
+          break;
+        default:
+          break;
+      }
+      return Sys::ok();
+    }
     case B___semwait_signal: case B___semwait_signal_nocancel: {
       // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
       // legacy condition variables.

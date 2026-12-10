@@ -302,6 +302,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
   th->call_state = 0;
+  {
+    const char* base = strrchr(path_buf, '/');
+    threads::program_priority(base ? base + 1 : path_buf, th);
+  }
   th->suspend_count = 0;
   th->stopped = 0;
 
@@ -492,6 +496,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = host;
     }
+    kevent::proc_watch_start();  // poll_children looks after it from now on
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
@@ -597,6 +602,7 @@ trap::Sys fork() {
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
+    kevent::proc_watch_start();  // poll_children looks after it from now on
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
@@ -657,16 +663,27 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
 int assume_identity(uint32_t uid, uint32_t gid) {
-  constexpr uint32_t kNone = 0xffffffffu;
-  if (uid == kNone && gid == kNone) {  // back to the process's (XNU: only when assuming one)
-    if (!assumed()) return d::EPERM_;
+  // Two spellings of "none": 0xffffffff (what settid_with_pid's revert passes here) and
+  // XNU's KAUTH_UID_NONE / KAUTH_GID_NONE, (~0 - 100) = 0xffffff9b, which is what libc's
+  // pthread_setugid_np(KAUTH_UID_NONE, KAUTH_GID_NONE) sends to go back to the process's
+  // credential. Only the first was recognised, so the revert was taken as "assume uid
+  // 0xffffff9b while already assuming one" -> EPERM, and libc aborted the caller
+  // ("pthread_setugid_np failed to restore root privs from 33/33; error 1"):
+  // MobileInstallationHelperService died on every install-related request.
+  constexpr uint32_t kNone = 0xffffffffu, kKauthNone = 0xffffff9bu;
+  auto none = [&](uint32_t v) { return v == kNone || v == kKauthNone; };
+  if (uid == kKauthNone || (uid == kNone && gid == kNone)) {  // back to the process's
+    // XNU answers EPERM when the thread assumes nothing. Going back to what one already is
+    // changes nothing, and the only callers (libc's restore paths) abort the whole process
+    // on any failure, so it is answered as done; a non-root process still gets EPERM.
+    if (!assumed()) return self().cred.euid == 0 ? 0 : d::EPERM_;
     t_assumed_by = 0;
     return 0;
   }
   if (assumed() || self().cred.euid != 0) return d::EPERM_;  // no nesting; superuser only
   t_cred = self().cred;
-  if (uid != kNone) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
-  if (gid != kNone) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
+  if (!none(uid)) t_cred.ruid = t_cred.euid = t_cred.svuid = uid;
+  if (!none(gid)) t_cred.rgid = t_cred.egid = t_cred.svgid = gid;
   t_assumed_by = self().pid;
   return 0;
 }

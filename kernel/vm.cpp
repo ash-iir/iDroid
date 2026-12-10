@@ -11,7 +11,9 @@
 #include <unistd.h>
 
 #include <mutex>
+#include <new>
 
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "shm.h"
@@ -21,7 +23,11 @@ namespace {
 
 constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
 uint64_t g_bits[kPages / 64];  // 1 = used
-std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
+// The page map's lock. A futex lock, not a bare spin: allocate() can walk megabytes of the
+// map with it held, and a holder that is preempted (now that threads run at their QoS's
+// priority, a background one) left every other thread of the process that maps or
+// unmaps memory spinning at full speed for the rest of its time slice.
+Lock g_lock;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
 
@@ -67,8 +73,8 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
 }
 
 struct Guard {
-  Guard() { while (g_lock.test_and_set(std::memory_order_acquire)) {} }
-  ~Guard() { g_lock.clear(std::memory_order_release); }
+  Guard() { g_lock.lock(); }
+  ~Guard() { g_lock.unlock(); }
 };
 
 // Returns the first used page index in [p, p + n), or UINT64_MAX if all n pages are free.
@@ -146,7 +152,7 @@ void reset() {
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
+  new (&g_lock) Lock();
 }
 
 void reset_keeping(const Range* kept, int nkept) {
@@ -171,7 +177,7 @@ void reset_keeping(const Range* kept, int nkept) {
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
-  g_lock.clear();
+  new (&g_lock) Lock();
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   for (int i = 0; i < nkept; ++i)
     set_range((kept[i].lo - kGuestLo) / kPage, (kept[i].hi - kept[i].lo) / kPage, true);
