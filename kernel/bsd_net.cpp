@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -11,20 +12,20 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <mutex>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <string_view>
 
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "kevent.h"
 #include "log.h"
 #include "memobj.h"
+#include "sensors.h"
+#include "signals.h"
 #include "trap.h"
 #include "vm.h"
-
-namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 namespace {
@@ -381,6 +382,77 @@ bool ipv4_route() {
   return ok;
 }
 
+// Whether the guest is online: what the app says of Android's default network (the battery
+// link, kernel/sensors.h) where it has said, else whether the host has an IPv4 route. A
+// network the app calls connected without an IPv4 route of its own (an IPv6-only carrier,
+// whose CLAT gives IPv4 sockets a way out on a stacked link) counts where the host's route
+// check says IPv4 goes out.
+bool online() {
+  sensors::Network n;
+  if (sensors::network(&n)) return n.connected && (n.has_ipv4 || ipv4_route());
+  return ipv4_route();
+}
+
+// ---- NECP descriptors that wake on a network change ----
+//
+// Network.framework waits for its NECP descriptor to be readable, then copies its clients'
+// results again (COPY_UPDATED_RESULT). Every NECP descriptor of a process is a duplicate of
+// one eventfd of the process's own, kept above the guest's descriptors; a thread waits for
+// the network report to change and makes it readable, so a path that began unsatisfied (iOS
+// booted before Android's network was up, or a phone that went offline and back) is asked
+// again instead of staying so. The copy that follows takes the event back; so does the thread
+// a second later, so that a client that never copies cannot keep the descriptor readable.
+std::mutex g_necp_lock;
+int g_necp_event = -1;   // (not close-on-exec: exec keeps this process and its threads)
+pid_t g_necp_pid = 0;    // the process that made it (a fork's child makes its own)
+
+void necp_drain() {
+  std::lock_guard<std::mutex> hold(g_necp_lock);
+  if (g_necp_event < 0 || g_necp_pid != getpid()) return;
+  uint64_t v;
+  while (read(g_necp_event, &v, sizeof v) == static_cast<ssize_t>(sizeof v)) {}
+}
+
+void* necp_watch_main(void*) {
+  uint32_t seen = sensors::network_generation();
+  const pid_t self = getpid();
+  while (true) {
+    sensors::wait_network(seen, -1);
+    const uint32_t now = sensors::network_generation();
+    if (now == seen) continue;
+    seen = now;
+    {
+      std::lock_guard<std::mutex> hold(g_necp_lock);
+      if (g_necp_pid != self) return nullptr;
+      uint64_t one = 1;
+      if (write(g_necp_event, &one, sizeof one) < 0) {}
+    }
+    usleep(1000 * 1000);
+    necp_drain();
+  }
+}
+
+// A new NECP descriptor: a duplicate of the process's event.
+Sys necp_open() {
+  std::lock_guard<std::mutex> hold(g_necp_lock);
+  if (g_necp_event < 0 || g_necp_pid != getpid()) {
+    int e = eventfd(0, EFD_NONBLOCK);
+    int high = e < 0 ? -1 : fcntl(e, F_DUPFD, 900);
+    if (e >= 0) close(e);
+    if (high < 0) return host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));  // as before: never wakes
+    g_necp_event = high;
+    g_necp_pid = getpid();
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (create_host_thread(&t, &attr, necp_watch_main, nullptr) != 0)
+      ILOG(kMissing, "necp: no thread to watch the network");
+    pthread_attr_destroy(&attr);
+  }
+  return host(fcntl(g_necp_event, F_DUPFD_CLOEXEC, 0));
+}
+
 Sys necp_action(const uint64_t* a) {
   if (fcntl(static_cast<int>(a[0]), F_GETFD) < 0) return Sys::fail(d::EBADF_);
   auto* id = gp<uint8_t>(a[2]);
@@ -397,6 +469,10 @@ Sys necp_action(const uint64_t* a) {
     uint32_t req_index = 0;
     memcpy(&req_index, id, sizeof req_index);
     Interface iface{};
+    // en0 is a Wi-Fi network (functional type IFRTYPE_FUNCTIONAL_WIFI_INFRA, 3), whatever
+    // Android's network is: an iPhone's one infrastructure interface, never expensive or
+    // constrained, so no app holds back or asks for cellular data it cannot have (no
+    // CommCenter here). Flags: NECP_INTERFACE_FLAG_HAS_DNS | NECP_INTERFACE_FLAG_IPV4_ROUTABLE.
     if (req_index == kInterfaceIndex) iface = {"en0", kInterfaceIndex, 1, 3, 0, 0x1400, 1500};
     else if (req_index == 1) iface = {"lo0", 1, 1, 1, 0, 0, 16384};
     else return Sys::fail(d::ENOENT_);
@@ -414,13 +490,23 @@ Sys necp_action(const uint64_t* a) {
     case 4: case 16: case 26: {
       static constexpr uint8_t empty[16]{};
       if (!memcmp(id, empty, 16)) return Sys::fail(d::ENOENT_);
-      // NECP results use packed TLVs with a one-byte type and a native 32-bit length.
+      if (a[1] != 4) necp_drain();  // the update the descriptor woke for is taken
+      // NECP results use packed TLVs with a one-byte type and a native 32-bit length:
+      // FLAGS (SATISFIED | HAS_IPV4 while online), POLICY_RESULT (PASS), INTERFACE_INDEX,
+      // EFFECTIVE_MTU and, while online, INTERFACE (generation, index) as XNU writes for the
+      // interface a path goes over: Network.framework's path lists its interfaces from it
+      // (nw_path_uses_interface_type, an interface type of Wi-Fi), where without it a
+      // satisfied path had no interface and code that asks for Wi-Fi or cellular saw neither.
       struct __attribute__((packed)) Field { uint8_t type; uint32_t length, value; };
-      bool up = ipv4_route();
+      struct __attribute__((packed)) InterfaceField { uint8_t type; uint32_t length, generation, index; };
+      const bool up = online();
       Field result[] = {{7, 4, up ? 0x24u : 0u}, {2, 4, 1}, {5, 4, kInterfaceIndex}, {10, 4, 1500}};
-      if (size < sizeof result) return Sys::fail(d::ERANGE_);
+      InterfaceField iface = {8, 8, 1, kInterfaceIndex};
+      const size_t total = sizeof result + (up ? sizeof iface : 0);
+      if (size < total) return Sys::fail(d::ERANGE_);
       memcpy(buf, result, sizeof result);
-      return Sys::ok(sizeof result);
+      if (up) memcpy(buf + sizeof result, &iface, sizeof iface);
+      return Sys::ok(total);
     }
     case 17:  // ADD_FLOW
       if (size < 36) return Sys::fail(d::EINVAL_);
@@ -587,7 +673,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_getsockopt: case B_setsockopt:
       *out = socket_option(fd, a, n == B_getsockopt);
       return true;
-    case B_necp_open: *out = host(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)); return true;
+    case B_necp_open: *out = necp_open(); return true;
     case B_necp_client_action: *out = necp_action(a); return true;
     default: return false;
   }
