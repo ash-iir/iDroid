@@ -492,11 +492,34 @@ void proc_check(int i) {
 }
 
 pthread_t g_proc_thread;
+// Whether this process has anything to learn from the shared process-events word: an
+// EVFILT_PROC knote was ever registered here, or it made children (posix_spawn, fork).
+// Until then its proc thread sleeps on a word of its own: the shared word is bumped at
+// every fork, exec and exit in the system, which woke this thread in each of the hundreds
+// of processes (and had each walk the process table under its shared lock) for events
+// none of them watched.
+std::atomic<bool> g_proc_watch{false};
+std::atomic<uint32_t> g_proc_watch_seq{0};
+
+}  // namespace
+
+void proc_watch_start() {
+  if (g_proc_watch.exchange(true, std::memory_order_acq_rel)) return;
+  g_proc_watch_seq.fetch_add(1, std::memory_order_release);
+  futex_call(&g_proc_watch_seq, FUTEX_WAKE_PRIVATE, 1);
+}
+
+namespace {
 
 void* proc_main(void*) {
   std::atomic<uint32_t>* w = proc::events_word();
   if (!w) return nullptr;
   while (true) {
+    uint32_t idle = g_proc_watch_seq.load(std::memory_order_acquire);
+    if (!g_proc_watch.load(std::memory_order_acquire)) {
+      futex_call(&g_proc_watch_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(idle));
+      continue;
+    }
     uint32_t seq = w->load();
     // Children that were killed: looked for whenever something happens to a process and,
     // while there are children, once a second.
@@ -665,6 +688,7 @@ int apply(int kq, const Kev& c) {
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
       case EVFILT_PROC: {
+        proc_watch_start();
         uint32_t execs, forks;
         bool exited;
         int32_t status;
@@ -1268,6 +1292,8 @@ void socket_connecting(int fd) {
 
 void reset_after_fork() {
   new (&g_lock) Lock();
+  g_proc_watch.store(false);
+  g_proc_watch_seq.store(0);
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   // Only what the parent used is written: the tables are megabytes, and a page that is

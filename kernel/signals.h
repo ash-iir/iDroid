@@ -33,6 +33,13 @@ struct ThreadHost {
   int32_t stopped;
   ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
+  // Scheduling (threads.cpp): the Linux nice value last applied to this thread
+  // (prio_set: whether one was), and the floor a time-constraint policy put on it.
+  int32_t prio_set;
+  int32_t prio_nice;
+  int32_t prio_rt;
+  int32_t prio_qos;  // the QoS class it runs at (0: unspecified)
+  void* worker;  // the workqueue's record of this thread (threads.cpp), if it is a worker
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -69,6 +76,8 @@ inline constexpr int kDumpSignal = 30;  // SIGPWR, which no guest signal maps to
 // inside the kernel holding a lock.
 inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal maps to
 int thread_suspend_port(uint32_t port);
+// The guest thread of this process whose thread port is `port` (null: none).
+ThreadHost* thread_of_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.

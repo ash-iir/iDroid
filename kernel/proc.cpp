@@ -302,6 +302,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   // An execve's call does not return to the old image: the thread is in no call.
   th->in_call = nullptr;
   th->call_state = 0;
+  {
+    const char* base = strrchr(path_buf, '/');
+    threads::program_priority(base ? base + 1 : path_buf, th);
+  }
   th->suspend_count = 0;
   th->stopped = 0;
 
@@ -492,6 +496,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       g->procs[pslot].host_pid = host;
     }
+    kevent::proc_watch_start();  // poll_children looks after it from now on
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     for (char** s = argv; *s; ++s) free(*s);
     for (char** s = envp; *s; ++s) free(*s);
@@ -597,6 +602,7 @@ trap::Sys fork() {
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
+    kevent::proc_watch_start();  // poll_children looks after it from now on
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
