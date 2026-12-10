@@ -70,11 +70,17 @@ final class PanelLink {
      * 0: now, as the server gets it.
      */
     synchronized void touch(long nanos, int finger, int phase, float x, float y) {
-        if (nanos != touchTime) {
+        if (socket == null) return;
+        // The time and the touch in one piece: one write, one segment, and the server never
+        // holds a time without its touch.
+        boolean timed = nanos != touchTime;
+        ByteBuffer b = ByteBuffer.allocate(timed ? 40 : 20).order(ByteOrder.LITTLE_ENDIAN);
+        if (timed) {
             touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+            b.putInt(TIME).putLong(nanos).putLong(0);
         }
-        send(packet(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        b.putInt(TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y);
+        outgoing.offer(b.array());
     }
 
     void key(int usage, boolean down) {
@@ -139,13 +145,31 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        // Touches are what this thread carries: ahead of the app's ordinary work.
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (RuntimeException ignored) {
+            // as it is, then
+        }
+        java.util.ArrayList<byte[]> more = new java.util.ArrayList<>();
+        java.io.ByteArrayOutputStream batch = new java.io.ByteArrayOutputStream(1024);
         while (running) {
             try {
                 byte[] packet = outgoing.take();
                 Socket s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
-                out.write(packet);
+                // Whatever else is waiting goes in the same write (a move's batched samples).
+                outgoing.drainTo(more);
+                if (more.isEmpty()) {
+                    out.write(packet);
+                } else {
+                    batch.reset();
+                    batch.write(packet, 0, packet.length);
+                    for (byte[] p : more) batch.write(p, 0, p.length);
+                    more.clear();
+                    batch.writeTo(out);
+                }
                 out.flush();
             } catch (InterruptedException e) {
                 return;
