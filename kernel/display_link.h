@@ -19,8 +19,12 @@
 //              picture; with fence 1 the packet carries one file descriptor, a sync fence that
 //              signals once the GPU has finished drawing it.
 // App to host:
-//   released:  'IDRL', sequence. The frame is off the screen (or was never shown): the host may
-//              draw into its buffer again.
+//   released:  'IDRL', sequence, fence. The frame is off the screen (or was never shown): the host
+//              may draw into its buffer again. With fence 1 the packet carries one file descriptor,
+//              the buffer's release fence (SurfaceFlinger's): the buffer is free once it signals,
+//              and the host hands it back to its queue with it (AImage_deleteAsync), so no thread
+//              waits for the screen to let go of it. A host that takes no descriptor (recv) loses
+//              the fence, the kernel closes it, and the buffer goes back at once.
 //   showing:   'IDSH', 1 or 0. Whether the app has a surface to show frames on: sent as the
 //              link begins and at each change. While it has none the host sends no frame.
 //

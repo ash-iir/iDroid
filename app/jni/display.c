@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -63,6 +64,9 @@ static struct Buffer g_buffers[kBuffers];
 static int g_started;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
+// The view under the layer has a newer picture than the layer's (one the panel link brought,
+// of a surface the GPU's host does not show): the layer hides until the host's next frame.
+static int g_uncovered;
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held). The
 // call is Android 11's, looked up: this library loads from 10.
@@ -84,6 +88,36 @@ static void send_released(int fd, uint32_t seq) {
   send(fd, &p, sizeof p, MSG_NOSIGNAL);
 }
 
+// The same with the buffer's release fence (owned by the caller, which closes it): the host
+// gives the buffer back to its queue behind the fence, and nobody here waits for it.
+static void send_released_fence(int fd, uint32_t seq, int fence) {
+  if (fence < 0) {
+    send_released(fd, seq);
+    return;
+  }
+  struct DisplayPacket p = {kDisplayReleased, seq, 1, 0, 0};
+  struct iovec iov = {&p, sizeof p};
+  struct msghdr msg = {0};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  union {
+    char buf[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr align;
+  } control;
+  memset(&control, 0, sizeof control);
+  msg.msg_control = control.buf;
+  msg.msg_controllen = sizeof control.buf;
+  struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+  cm->cmsg_level = SOL_SOCKET;
+  cm->cmsg_type = SCM_RIGHTS;
+  cm->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cm), &fence, sizeof(int));
+  ssize_t n;
+  do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  while (n < 0 && errno == EINTR);
+  (void)n;  // a failed send is the host gone: the link's end forgets its frames anyway
+}
+
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, 0, 0, 0};
@@ -99,25 +133,24 @@ struct Shown {
   struct Layer* layer;  // held
 };
 
+// It runs on a binder thread of this process: the release fence goes to the host with the
+// release (send_released_fence) instead of being waited for here, which held that thread for up
+// to a refresh per frame and handed the buffer back a refresh late.
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
   int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
-  if (fence >= 0) {
-    struct pollfd p = {fence, POLLIN, 0};
-    poll(&p, 1, 1000);
-    close(fence);
-  }
   pthread_mutex_lock(&g_lock);
   if (shown->replaced && shown->generation == g_generation && g_client >= 0)
-    send_released(g_client, shown->replaced_seq);
+    send_released_fence(g_client, shown->replaced_seq, fence);
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
+  if (fence >= 0) close(fence);
   free(shown);
 }
 
 // Shows or hides the layer, and how much (g_lock held, g_layer there).
 static void set_shown(ASurfaceTransaction* t) {
-  int visible = g_shown && g_on_screen && g_alpha > 0;
+  int visible = g_shown && g_on_screen && g_alpha > 0 && !g_uncovered;
   ASurfaceTransaction_setVisibility(t, g_layer->control,
                                     visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
   if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
@@ -146,6 +179,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     ++g_layer->holds;
     ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     g_on_screen = 1;
+    g_uncovered = 0;
     g_on_screen_seq = seq;
     g_frame_width = width, g_frame_height = height;
   }
@@ -239,6 +273,9 @@ static void serve(int fd) {
 
 static void* listen_main(void* arg) {
   (void)arg;
+  // This thread puts every frame on the screen: ahead of the app's ordinary work, as the
+  // system's own display threads are (failing that, it runs as it is).
+  setpriority(PRIO_PROCESS, 0, -8);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
@@ -326,6 +363,24 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
     set_shown(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The view under the layer has a newer picture than the layer: the layer hides until the next
+// frame of the GPU's host.
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_uncoverLayer(JNIEnv* env, jclass cls) {
+  (void)env;
+  (void)cls;
+  pthread_mutex_lock(&g_lock);
+  if (!g_uncovered && g_on_screen) {
+    g_uncovered = 1;
+    if (g_layer) {
+      ASurfaceTransaction* t = ASurfaceTransaction_create();
+      set_shown(t);
+      ASurfaceTransaction_apply(t);
+      ASurfaceTransaction_delete(t);
+    }
   }
   pthread_mutex_unlock(&g_lock);
 }

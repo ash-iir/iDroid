@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <map>
 #include <mutex>
@@ -208,18 +209,46 @@ class DisplayOut {
       }
       for (;;) {
         DisplayPacket p;
+        // A release may carry its buffer's release fence (display_link.h).
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
+        iovec iov = {&p, sizeof p};
+        msghdr msg = {};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
         ssize_t n;
-        do n = recv(sv[0], &p, sizeof p, 0);
+        do n = recvmsg(sv[0], &msg, MSG_CMSG_CLOEXEC);
         while (n < 0 && errno == EINTR);
-        if (n != static_cast<ssize_t>(sizeof p)) break;
+        int fence = -1;
+        // (The app sends one descriptor at most, in one header: the first is all there is.)
+        cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr;
+        if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+          const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+          for (size_t i = 0; i < count; ++i) {
+            int got;
+            memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+            if (fence < 0 && p.magic == kDisplayReleased) fence = got;
+            else close(got);
+          }
+        }
+        if (n != static_cast<ssize_t>(sizeof p)) {
+          if (fence >= 0) close(fence);
+          break;
+        }
         std::lock_guard<std::mutex> hold(lock_);
         if (p.magic == kDisplayReleased) {
           auto it = held_.find(p.a);
           if (it != held_.end()) {
-            AImage_delete(it->second);
+            // Back to the queue behind the fence: the swapchain's next take of it waits on the
+            // GPU for the screen to let go, no thread here does (AImage_deleteAsync owns it).
+            if (fence >= 0) AImage_deleteAsync(it->second, fence);
+            else AImage_delete(it->second);
+            fence = -1;
             held_.erase(it);
             ++released_;
           }
+          if (fence >= 0) close(fence);
         } else if (p.magic == kDisplayShowing) {
           const bool showing = p.a != 0;
           if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");

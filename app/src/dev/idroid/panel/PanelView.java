@@ -279,6 +279,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             frame.copyPixelsFromBuffer(pixels);
             ++linkFrames;
         }
+        // A picture of the panel link's is one the GPU's host does not show (a surface the CPU
+        // drew): the layer over it, holding the host's last, steps aside until the host's next.
+        DisplayLink.uncover(this);
         if (resized) layoutScreen(getWidth(), getHeight());
         draw();
     }

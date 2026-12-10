@@ -49,6 +49,14 @@ final class DisplayLink {
         return LOADED ? frameCount() : 0;
     }
 
+    /**
+     * The view under the layer has a newer picture than the layer (one the panel link brought,
+     * which the GPU's host does not show): the layer steps aside until the host's next frame.
+     */
+    static synchronized void uncover(PanelView view) {
+        if (view == owner) uncoverLayer();
+    }
+
     /** How many pictures a second the layer gets at most: what it asks the screen to refresh at. */
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
@@ -61,6 +69,8 @@ final class DisplayLink {
     private static native void setAlpha(float alpha);
 
     private static native long frameCount();
+
+    private static native void uncoverLayer();
 
     private static native void setPanel(int left, int top, int width, int height, boolean on);
 
