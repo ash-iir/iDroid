@@ -83,7 +83,9 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
 };
-inline constexpr int kMaxFps = 30;
+// (The pictures the GPU's host shows go their own way, at the screen's rate: this is the CPU's
+// path, and a client that cannot take more holds it back by the socket alone.)
+inline constexpr int kMaxFps = 60;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
