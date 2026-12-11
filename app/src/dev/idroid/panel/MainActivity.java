@@ -75,6 +75,7 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel, this);
         panel.setLink(link);
         watch = Device.current(this) == Device.WATCH;
+        if (!watch) LocationLink.ask(this);  // where it is, for iOS's Location Services (asked once)
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
         if (!watch) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
@@ -293,6 +294,7 @@ public final class MainActivity extends Activity {
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
+        if (!watch) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
     }
 
     /**
@@ -350,6 +352,8 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(request, permissions, results);
         if (request == CameraLink.REQUEST && camera != null)
             camera.permissionResult(results.length != 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        else if (request == LocationLink.REQUEST && !watch)
+            LocationLink.start(this);
     }
 
     /**
@@ -377,6 +381,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (!watch) LocationLink.stop(this);
         if (camera != null) { camera.close(); camera = null; }
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);

@@ -14,6 +14,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "sensors.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -220,8 +221,43 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr int kLocationOid = 0x1ffe;  // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kLocationName[] = "net.idroid.location";
+
+// net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
+// read only. The value: u32 count of fixes, u32 0, i64 age in ms, then sensors::Fix.
+// ENOENT before the first fix.
+Sys location_value(const uint64_t* a) {
+  struct __attribute__((packed)) Value {
+    uint32_t generation, zero;
+    int64_t age_ms;
+    sensors::Fix fix;
+  } v{};
+  static_assert(sizeof v == 52);
+  if (a[4]) return Sys::fail(d::EPERM_);
+  uint32_t generation;
+  int64_t age_ms;
+  if (!sensors::location(&v.fix, &generation, &age_ms)) return Sys::fail(d::ENOENT_);
+  v.generation = generation;
+  v.age_ms = age_ms;
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  if (!a[2]) {
+    uint64_t sz = sizeof v;
+    return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  uint64_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (cap < sizeof v) {
+    uint64_t sz = sizeof v;
+    if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+    return Sys::fail(d::ENOMEM_);
+  }
+  if (!copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
+  uint64_t sz = sizeof v;
+  return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 Dyn g_dyn[64];
 int g_ndyn;
 
@@ -325,6 +361,13 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
       return Sys::ok();
     }
+    if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
+      int oid = kLocationOid;
+      if (!copy_out(a[2], &oid, 4)) return Sys::fail(d::EFAULT_);
+      uint64_t l = 4;
+      if (!copy_out(a[3], &l, 8)) return Sys::fail(d::EFAULT_);
+      return Sys::ok();
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -358,6 +401,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kLocationOid) return location_value(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -390,6 +434,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1])) return location_value(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);

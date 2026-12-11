@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "sensors.h"
 #include "log.h"
 
 namespace idroid::hostlink {
@@ -358,9 +359,12 @@ void* listen_main(void*) {
   return nullptr;
 }
 
-// ---- the battery ----
+// ---- the battery (and location reports on the same link) ----
+static_assert(sizeof(sensors::Fix) == sizeof(battery::Report),
+              "every record on the battery link is 40 bytes");
 
-constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kBatteryMagic = 0x54424449;   // 'IDBT'
+constexpr uint32_t kLocationMagic = 0x434c4449;  // 'IDLC' (kernel/sensors.h)
 std::mutex g_battery_fds_lock;
 int g_battery_listener = -1;
 int g_battery_client = -1;
@@ -411,10 +415,17 @@ void* battery_main(void*) {
         have = 0;
         uint32_t magic;
         memcpy(&magic, record, 4);
-        if (magic != kBatteryMagic) break;
-        battery::Report reading;
-        memcpy(&reading, record + 4, sizeof reading);
-        if (valid_battery_report(reading)) battery::report(reading);
+        if (magic == kBatteryMagic) {
+          battery::Report reading;
+          memcpy(&reading, record + 4, sizeof reading);
+          if (valid_battery_report(reading)) battery::report(reading);
+        } else if (magic == kLocationMagic) {
+          sensors::Fix f;
+          memcpy(&f, record + 4, sizeof f);
+          sensors::report_location(f);
+        } else {
+          break;
+        }
       }
     }
     std::lock_guard<std::mutex> hold(g_battery_fds_lock);
