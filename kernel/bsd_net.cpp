@@ -7,6 +7,7 @@
 #include <net/if.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -455,34 +456,227 @@ Sys connect_socket(int fd, Address& dst) {
   return result;
 }
 
+Sys advisory_option(const uint64_t* a, bool get) {
+  if (!get) {
+    if (a[4] && !vm::range_in_guest(a[3], a[4])) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
+  if (a[3] && a[4]) {
+    if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+    uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
+    if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+    if (n) {
+      memobj::prepare_write(a[3], n);
+      memset(gp<void>(a[3]), 0, n);
+    }
+  }
+  return Sys::ok();
+}
+
+#ifndef TCP_NOTSENT_LOWAT
+#define TCP_NOTSENT_LOWAT 25
+#endif
+
+uint8_t darwin_tcp_state(uint8_t linux_state) {
+  switch (linux_state) {
+    case TCP_ESTABLISHED: return 4;
+    case TCP_SYN_SENT: return 2;
+    case TCP_SYN_RECV: return 3;
+    case TCP_FIN_WAIT1: return 6;
+    case TCP_FIN_WAIT2: return 9;
+    case TCP_TIME_WAIT: return 10;
+    case TCP_CLOSE: return 0;
+    case TCP_CLOSE_WAIT: return 5;
+    case TCP_LAST_ACK: return 8;
+    case TCP_LISTEN: return 1;
+    case TCP_CLOSING: return 7;
+    default: return 0;
+  }
+}
+
+Sys tcp_connection_info(int fd, const uint64_t* a) {
+  if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+  auto* len = gp<socklen_t>(a[4]);
+  if (*len && !vm::range_in_guest(a[3], *len)) return Sys::fail(d::EFAULT_);
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) < 0) return Sys::fail(d::err(errno));
+  struct DarwinTcpConnectionInfo {
+    uint8_t tcpi_state;
+    uint8_t tcpi_snd_wscale;
+    uint8_t tcpi_rcv_wscale;
+    uint8_t pad1;
+    uint32_t tcpi_options;
+    uint32_t tcpi_flags;
+    uint32_t tcpi_rto;
+    uint32_t tcpi_maxseg;
+    uint32_t tcpi_snd_ssthresh;
+    uint32_t tcpi_snd_cwnd;
+    uint32_t tcpi_snd_wnd;
+    uint32_t tcpi_snd_sbbytes;
+    uint32_t tcpi_rcv_wnd;
+    uint32_t tcpi_rttcur;
+    uint32_t tcpi_srtt;
+    uint32_t tcpi_rttvar;
+    uint32_t tcpi_tfo_flags;
+    uint64_t tcpi_txbytes;
+    uint64_t tcpi_txretransmitbytes;
+    uint64_t tcpi_rxbytes;
+    uint64_t tcpi_rxoutoforderbytes;
+    uint64_t tcpi_txretransmitpackets;
+    uint64_t pad2;
+  } info{};
+  static_assert(sizeof(DarwinTcpConnectionInfo) == 104);
+  info.tcpi_state = darwin_tcp_state(ti.tcpi_state);
+  info.tcpi_snd_wscale = ti.tcpi_snd_wscale;
+  info.tcpi_rcv_wscale = ti.tcpi_rcv_wscale;
+  info.tcpi_rto = ti.tcpi_rto / 1000;
+  info.tcpi_maxseg = ti.tcpi_snd_mss;
+  info.tcpi_snd_ssthresh = ti.tcpi_snd_ssthresh;
+  info.tcpi_snd_cwnd = ti.tcpi_snd_cwnd;
+  info.tcpi_rttcur = ti.tcpi_rtt / 1000;
+  info.tcpi_srtt = ti.tcpi_rtt / 1000;
+  info.tcpi_rttvar = ti.tcpi_rttvar / 1000;
+  socklen_t n = std::min<socklen_t>(*len, sizeof info);
+  if (n) {
+    memobj::prepare_write(a[3], n);
+    memcpy(gp<void>(a[3]), &info, n);
+  }
+  memobj::prepare_write(a[4], sizeof *len);
+  *len = n;
+  return Sys::ok();
+}
+
+// Darwin IPPROTO_TCP TCP_INFO (0x200, XNU bsd/netinet/tcp_private.h struct tcp_info).
+Sys tcp_info_option(int fd, const uint64_t* a) {
+  if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+  auto* len = gp<socklen_t>(a[4]);
+  if (*len && !vm::range_in_guest(a[3], *len)) return Sys::fail(d::EFAULT_);
+  struct tcp_info ti{};
+  socklen_t tilen = sizeof ti;
+  if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) < 0) return Sys::fail(d::err(errno));
+  struct DarwinTcpInfo {
+    uint8_t tcpi_state;
+    uint8_t tcpi_options;
+    uint8_t tcpi_snd_wscale;
+    uint8_t tcpi_rcv_wscale;
+    uint32_t tcpi_flags;
+    uint32_t tcpi_rto;
+    uint32_t tcpi_snd_mss;
+    uint32_t tcpi_rcv_mss;
+    uint32_t tcpi_rttcur;
+    uint32_t tcpi_srtt;
+    uint32_t tcpi_rttvar;
+    uint32_t tcpi_rttbest;
+    uint32_t tcpi_snd_ssthresh;
+    uint32_t tcpi_snd_cwnd;
+    uint32_t tcpi_rcv_space;
+    uint32_t tcpi_snd_wnd;
+    uint32_t tcpi_snd_nxt;
+    uint32_t tcpi_rcv_nxt;
+    int32_t tcpi_last_outif;
+    uint32_t tcpi_snd_sbbytes;
+    uint64_t tcpi_txpackets;
+    uint64_t tcpi_txbytes;
+    uint64_t tcpi_txretransmitbytes;
+    uint64_t tcpi_txunacked;
+    uint64_t tcpi_rxpackets;
+    uint64_t tcpi_rxbytes;
+    uint64_t tcpi_rxduplicatebytes;
+    uint64_t tcpi_rxoutoforderbytes;
+    uint64_t tcpi_snd_bw;
+    uint8_t tcpi_synrexmits;
+    uint8_t tcpi_unused1;
+    uint16_t tcpi_unused2;
+    uint32_t pad_cell;
+    uint64_t tcpi_cell_rxpackets;
+    uint64_t tcpi_cell_rxbytes;
+    uint64_t tcpi_cell_txpackets;
+    uint64_t tcpi_cell_txbytes;
+    uint64_t tcpi_wifi_rxpackets;
+    uint64_t tcpi_wifi_rxbytes;
+    uint64_t tcpi_wifi_txpackets;
+    uint64_t tcpi_wifi_txbytes;
+    uint64_t tcpi_wired_rxpackets;
+    uint64_t tcpi_wired_rxbytes;
+    uint64_t tcpi_wired_txpackets;
+    uint64_t tcpi_wired_txbytes;
+    uint32_t tcpi_connstatus;
+    uint16_t tcpi_tfo_bits;
+    uint16_t tcpi_ecn_if_bits;
+    uint32_t tcpi_ecn_recv_ce;
+    uint32_t tcpi_ecn_recv_cwr;
+    uint32_t tcpi_rcvoopack;
+    uint32_t tcpi_pawsdrop;
+    uint32_t tcpi_sack_recovery_episode;
+    uint32_t tcpi_reordered_pkts;
+    uint32_t tcpi_dsack_sent;
+    uint32_t tcpi_dsack_recvd;
+    uint32_t tcpi_flowhash;
+    uint32_t pad_txretrans;
+    uint64_t tcpi_txretransmitpackets;
+    uint32_t tcpi_rcv_srtt;
+    uint32_t tcpi_client_accecn_state;
+    uint32_t tcpi_server_accecn_state;
+    uint32_t pad_ecn;
+    uint64_t tcpi_ecn_capable_packets_sent;
+    uint64_t tcpi_ecn_capable_packets_acked;
+    uint64_t tcpi_ecn_capable_packets_marked;
+    uint64_t tcpi_ecn_capable_packets_lost;
+    uint64_t tcpi_received_ce_packets;
+    uint64_t tcpi_received_ect0_bytes;
+    uint64_t tcpi_received_ect1_bytes;
+    uint64_t tcpi_received_ce_bytes;
+    uint64_t tcpi_delivered_ect0_bytes;
+    uint64_t tcpi_delivered_ect1_bytes;
+    uint64_t tcpi_delivered_ce_bytes;
+    uint64_t tcpi_flow_control_total_time;
+    uint64_t tcpi_rcvwnd_limited_total_time;
+    uint64_t tcpi_pacing_rate;
+    uint64_t tcpi_max_pacing_rate;
+  } info{};
+  static_assert(sizeof(DarwinTcpInfo) == 440);
+  info.tcpi_state = darwin_tcp_state(ti.tcpi_state);
+  info.tcpi_snd_wscale = ti.tcpi_snd_wscale;
+  info.tcpi_rcv_wscale = ti.tcpi_rcv_wscale;
+  info.tcpi_rto = ti.tcpi_rto / 1000;
+  info.tcpi_snd_mss = ti.tcpi_snd_mss;
+  info.tcpi_rcv_mss = ti.tcpi_rcv_mss;
+  info.tcpi_rttcur = ti.tcpi_rtt / 1000;
+  info.tcpi_srtt = ti.tcpi_rtt / 1000;
+  info.tcpi_rttvar = ti.tcpi_rttvar / 1000;
+  info.tcpi_rttbest = ti.tcpi_min_rtt / 1000;
+  info.tcpi_snd_ssthresh = ti.tcpi_snd_ssthresh;
+  info.tcpi_snd_cwnd = ti.tcpi_snd_cwnd;
+  info.tcpi_last_outif = kInterfaceIndex;
+  info.tcpi_ecn_if_bits = (1u << 7) | (1u << 9);  // tcpi_if_wifi | tcpi_if_wifi_infra
+  socklen_t n = std::min<socklen_t>(*len, sizeof info);
+  if (n) {
+    memobj::prepare_write(a[3], n);
+    memcpy(gp<void>(a[3]), &info, n);
+  }
+  memobj::prepare_write(a[4], sizeof *len);
+  *len = n;
+  return Sys::ok();
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
-  int level = a[1], opt = a[2];
+  const int raw_level = static_cast<int>(a[1]), raw_opt = static_cast<int>(a[2]);
+  int level = raw_level, opt = raw_opt;
   int domain;
   socklen_t domain_len = sizeof domain;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &domain_len) < 0) {
     if (errno == EBADF) return Sys::fail(d::EBADF_);
     // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
-    if (get && a[3] && a[4]) {
-      if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
-      uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
-      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
-      if (n) memset(gp<void>(a[3]), 0, n);
-    }
-    return Sys::ok();
+    return advisory_option(a, get);
   }
   if (domain != AF_INET && domain != AF_INET6) {
     // Local socket pairs and inert control sockets have advisory options.
-    if (get && a[3] && a[4]) {
-      if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
-      uint32_t n = std::min(*gp<uint32_t>(a[4]), 4096u);
-      if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
-      if (n) memset(gp<void>(a[3]), 0, n);
-    }
-    return Sys::ok();
+    return advisory_option(a, get);
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
-  bool policy = false;  // advisory Darwin options: set is accepted, get answers 0
+  bool nread = false;
   bool is_timeval = false;
   if (level == 0xffff) {
     level = SOL_SOCKET;
@@ -490,33 +684,152 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
       case 0x20: opt = SO_BROADCAST; break;
+      case 0x80:
+      case 0x1080: opt = SO_LINGER; break;
       case 0x200: opt = SO_REUSEPORT; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
+      case 0x1004: opt = SO_RCVLOWAT; break;
       case 0x1005: opt = SO_SNDTIMEO; is_timeval = true; break;
       case 0x1006: opt = SO_RCVTIMEO; is_timeval = true; break;
       case 0x1007: opt = SO_ERROR; break;
       case 0x1008: opt = SO_TYPE; break;
+      case 0x1020:
+        if (!get) {
+          ILOG(kMissing, "setsockopt fd %d level %#x opt %#x", fd, raw_level, raw_opt);
+          return Sys::fail(d::ENOPROTOOPT_);
+        }
+        nread = true;
+        break;
       case 0x1022:
         if (!get) return Sys::ok();  // send uses MSG_NOSIGNAL
         nosigpipe = true;
         break;
-      // SO_RESTRICTIONS (interfaces a socket may not use) and SO_OPPORTUNISTIC (traffic
-      // that yields to others): Darwin's network policy, which the one interface here has
-      // nothing to apply to. lockdownd closes its listener where SO_RESTRICTIONS fails.
-      case 0x1081: case 0x1102:
-        if (!get) return Sys::ok();
-        policy = true;
-        break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      case 0x0001:  // SO_DEBUG
+      case 0x0010:  // SO_DONTROUTE
+      case 0x0400:  // SO_TIMESTAMP
+      case 0x0800:  // SO_TIMESTAMP_MONOTONIC
+      case 0x1003:  // SO_SNDLOWAT
+      case 0x1021:  // SO_NKE
+      case 0x1023:  // SO_NOADDRERR
+      case 0x1024:  // SO_NWRITE
+      case 0x1025:   // SO_REUSESHAREUID
+      case 0x1026:   // SO_NOTIFYCONFLICT
+      case 0x1081:   // SO_RESTRICTIONS
+      case 0x1082:   // SO_RANDOMPORT
+      case 0x1083:   // SO_NP_EXTENSIONS
+      case 0x1085:   // SO_EXECPATH
+      case 0x1086:   // SO_TRAFFIC_CLASS
+      case 0x1087:   // SO_RECV_TRAFFIC_CLASS
+      case 0x1090:   // SO_PRIVILEGED_TRAFFIC_CLASS
+      case 0x1102:   // SO_OPPORTUNISTIC
+      case 0x1104:   // SO_RECV_ANYIF
+      case 0x1105:   // SO_TRAFFIC_MGT_BACKGROUND
+      case 0x1106:   // SO_FLOW_DIVERT_TOKEN
+      case 0x1107:   // SO_DELEGATED
+      case 0x1108:   // SO_DELEGATED_UUID
+      case 0x1109:   // SO_NECP_ATTRIBUTES
+      case 0x1110:   // SO_CFIL_SOCK_ID
+      case 0x1111:   // SO_NECP_CLIENTUUID
+      case 0x1112:   // SO_NUMRCVPKT
+      case 0x1113:   // SO_NECP_LISTENUUID
+      case 0x1114:   // SO_EXTENDED_BK_IDLE
+      case 0x1115:   // SO_NETSVC_MARKING_LEVEL
+      case 0x1116:   // SO_NET_SERVICE_TYPE
+      case 0x1118:   // SO_INTCOPROC_ALLOW
+      case 0x1119:   // SO_MARK_WAKE_PKT
+      case 0x1120:   // SO_RECV_WAKE_PKT
+      case 0x1121:   // SO_TRAFFIC_CLASS_STATS
+      case 0x1122:   // SO_POLICY_FAIL_MSG
+      case 0x1123:
+      case 0x1124:
+      case 0x1125:
+      case 0x1126:
+      case 0x1130:   // SO_FALLBACK_MODE
+      case 0x1132:   // SO_MARK_CELLFALLBACK_UUID
+      case 0x1133:   // SO_APPLICATION_ID
+      case 0x1135:   // SO_MARK_DOMAIN_INFO_SILENT
+      case 0x1136:   // SO_MAX_PACING_RATE
+      case 0x1137:   // SO_CONNECTION_IDLE
+      case 0x10000:  // SO_NOWAKEFROMSLEEP
+      case 0x20000:  // SO_NOAPNFALLBK
+        return advisory_option(a, get);
+      default:
+        ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
+        return Sys::fail(d::ENOPROTOOPT_);
     }
-  } else if (level == IPPROTO_IP && opt == 3) {
-    opt = IP_TOS;
-  } else if (level == IPPROTO_TCP && opt == 1) {
-    opt = TCP_NODELAY;
-  } else if (level == IPPROTO_IPV6 && opt == 27) {
-    opt = IPV6_V6ONLY;
-  } else if (!out_if) {
+  } else if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 1: opt = IP_OPTIONS; break;
+      case 2: opt = IP_HDRINCL; break;
+      case 3: opt = IP_TOS; break;
+      case 4: opt = IP_TTL; break;
+      case 20:  // IP_RECVIF
+      case 21:  // IP_RECVDSTADDR
+      case 24:  // IP_RECVTTL
+      case 25:  // IP_BOUND_IF
+      case 26:  // IP_PKTINFO / IP_RECVPKTINFO
+      case 27:  // IP_RECVTOS
+      case 28:  // IP_DONTFRAG
+      case 36:  // IP_TRAFFIC_CLASS
+        return advisory_option(a, get);
+      case kIpOutIf:
+        if (!out_if) {
+          ILOG(kMissing, "setsockopt fd %d level %#x opt %#x", fd, raw_level, raw_opt);
+          return Sys::fail(d::ENOPROTOOPT_);
+        }
+        break;
+      default:
+        ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: opt = IPV6_UNICAST_HOPS; break;
+      case 27: opt = IPV6_V6ONLY; break;
+      case 36: opt = IPV6_TCLASS; break;
+      case 35:   // IPV6_RECVTCLASS
+      case 37:   // IPV6_RECVHOPLIMIT
+      case 61:   // IPV6_RECVPKTINFO
+      case 62:   // IPV6_DONTFRAG
+      case 63:   // IPV6_PREFER_TEMPADDR
+      case 125:  // IPV6_BOUND_IF
+        return advisory_option(a, get);
+      default:
+        ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_TCP) {
+    switch (opt) {
+      case 1: opt = TCP_NODELAY; break;
+      case 2: opt = TCP_MAXSEG; break;
+      case 0x10: opt = TCP_KEEPIDLE; break;
+      case 0x101: opt = TCP_KEEPINTVL; break;
+      case 0x102: opt = TCP_KEEPCNT; break;
+      case 0x201: opt = TCP_NOTSENT_LOWAT; break;
+      case 0x106:  // TCP_CONNECTION_INFO
+        if (!get) return Sys::ok();
+        return tcp_connection_info(fd, a);
+      case 0x200:  // TCP_INFO
+        if (!get) return Sys::fail(d::ENOPROTOOPT_);
+        return tcp_info_option(fd, a);
+      case 0x20:   // TCP_CONNECTIONTIMEOUT
+      case 0x80:   // TCP_RXT_CONNDROPTIME
+      case 0x103:  // TCP_SENDMOREACKS
+      case 0x104:  // TCP_ENABLE_ECN
+      case 0x105:  // TCP_FASTOPEN
+      case 0x109:  // TCP_ECN_MODE
+      case 0x202:  // TCP_ADAPTIVE_READ_TIMEOUT
+      case 0x203:  // TCP_ADAPTIVE_WRITE_TIMEOUT
+        return advisory_option(a, get);
+      default:
+        ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
+        return Sys::fail(d::ENOPROTOOPT_);
+    }
+  } else if (level == IPPROTO_UDP && (opt == 1 || opt == 2)) {  // UDP_NOCKSUM, UDP_KEEPALIVE_OFFLOAD
+    return advisory_option(a, get);
+  } else {
+    ILOG(kMissing, "%s fd %d level %#x opt %#x", get ? "getsockopt" : "setsockopt", fd, raw_level, raw_opt);
     return Sys::fail(d::ENOPROTOOPT_);
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
@@ -549,15 +862,15 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   }
   if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
   auto* len = gp<socklen_t>(a[4]);
-  if (out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR)) {
+  if (out_if || nosigpipe || nread || (level == SOL_SOCKET && opt == SO_ERROR)) {
     if (!vm::range_in_guest(a[3], sizeof(int))) return Sys::fail(d::EFAULT_);
     if (*len < sizeof(int)) return Sys::fail(d::EINVAL_);
     int value = 0;
     *len = sizeof value;
     if (nosigpipe) {
       value = 1;
-    } else if (policy) {
-      value = 0;
+    } else if (nread) {
+      if (ioctl(fd, FIONREAD, &value) < 0) return Sys::fail(d::err(errno));
     } else if (out_if) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
@@ -874,7 +1187,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if (ep.srcif && ep.srcif != 1 && ep.srcif != kInterfaceIndex) {
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
@@ -887,6 +1203,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         if (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_DGRAM)
           e = d::err(ENETUNREACH);
       }
+      if (!e && a[5]) e = d::ENOTSUP_;
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
         if (!e && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
