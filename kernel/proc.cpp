@@ -35,6 +35,10 @@
 
 namespace idroid {
 extern char g_exe_path[1024];
+namespace trap {
+void net_before_fork();
+void net_after_fork(bool child);
+}  // namespace trap
 }
 
 namespace idroid::proc {
@@ -50,8 +54,10 @@ pid_t fork_guest() {
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
+  trap::net_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
+  trap::net_after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
