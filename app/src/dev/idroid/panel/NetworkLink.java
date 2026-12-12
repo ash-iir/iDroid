@@ -58,16 +58,18 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
-    // One 12-byte record per IPv4 address. A directly connected route has no gateway.
+    // One 16-byte record per IPv4 address. A direct default has no gateway.
     private void write(LinkProperties properties) {
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
                 if (properties != null) {
                     byte[] gateway = new byte[4];
+                    boolean hasDefault = false;
                     for (RouteInfo r : properties.getRoutes()) {
-                        if (r.isDefaultRoute() && r.getGateway() instanceof Inet4Address) {
-                            gateway = r.getGateway().getAddress();
+                        if (r.isDefaultRoute() && r.getDestination().getAddress() instanceof Inet4Address) {
+                            hasDefault = true;
+                            if (r.getGateway() instanceof Inet4Address) gateway = r.getGateway().getAddress();
                             break;
                         }
                     }
@@ -77,6 +79,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         int prefix = a.getPrefixLength();
                         out.writeInt(prefix == 0 ? 0 : -1 << (32 - prefix));
                         out.write(gateway);
+                        out.writeInt(hasDefault ? 1 : 0);
                     }
                 }
             }

@@ -61,6 +61,18 @@ static int interfaces(void) {
   bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && (len != 140 || data[4] != index));
   if (len == 140) printf("default gateway %u.%u.%u.%u\n", data[112], data[113], data[114], data[115]);
 
+  size_t gateway_len = len;
+  route[4] = 1;  // NET_RT_DUMP includes directly attached defaults
+  route[5] = 0;
+  len = sizeof data;
+  bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && data[4] != index);
+  if (gateway_len) {
+    bad |= len != 140 || !(data[8] & 2) || data[109] != AF_INET;
+  } else if (len) {
+    bad |= len != 144 || (data[8] & 2) || data[109] != AF_LINK || data[110] != index;
+    printf("direct default link %u\n", data[110]);
+  }
+
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return 1;
   struct __attribute__((packed)) { int32_t size; void* buf; } conf = {47, data};
@@ -73,6 +85,9 @@ static int interfaces(void) {
   memcpy(data, "en0", 3);
   bad |= ioctl(fd, 0xc02c6938ul, data) || data[16] != 0x20;
   if (mask) bad |= ioctl(fd, 0xc0206925ul, data) || memcmp(data + 20, &mask, 4);
+  bad |= ioctl(fd, 0xc0206922ul, data) != -1 || errno != EADDRNOTAVAIL;
+  bad |= ioctl(fd, 0xc0206950ul, data) || ioctl(fd, 0xc080696eul, data);
+  bad |= ioctl(fd, 0xc030694cul, data) || data[16] != (1500 & 255) || data[44] != 64;
   close(fd);
   printf("interface queries: %s\n", bad ? "failed" : "ok");
   return bad;

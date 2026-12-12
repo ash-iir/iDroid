@@ -210,9 +210,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
 at the same index (4) as NECP. `kernel/bsd_if.cpp` selects the source address with a
 UDP connect which sends no traffic. The panel writes the default network's IPv4
-addresses, masks and gateways to `network-v4` beside the root on link changes. Only
-a record matching the active source is used. Without the panel, the kernel queries
-Linux interfaces and routes. A missing gateway does not imply a router at .1.
+addresses, masks, gateways and default route presence to `network-v4` beside the root.
+If the active source is absent (for example on a stacked 464XLAT link), the kernel
+queries Linux for that address and its route. A directly connected default route
+identifies the link itself and has no IPv4 gateway.
 
 Guest networking (`kernel/bsd_net.cpp`, `guest/dns/idroid-dns.c`) uses Android sockets and
 the app's network access:

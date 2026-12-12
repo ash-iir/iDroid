@@ -27,12 +27,13 @@ namespace d = idroid::darwin;
 
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
+  bool has_default = false;
   int flags() const { return addr ? 0x8863 : 0x8822; }
 };
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
 // route, e.g. a cellular link, need not have a gateway. Never guess one from the IP.
-uint32_t gateway_to(uint32_t dest, uint32_t src) {
+uint32_t gateway_to(uint32_t dest, uint32_t src, bool& routed) {
   int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (fd < 0) return 0;
   struct Request {
@@ -59,6 +60,8 @@ uint32_t gateway_to(uint32_t dest, uint32_t src) {
   auto* h = reinterpret_cast<nlmsghdr*>(buf);
   if (n < static_cast<ssize_t>(NLMSG_LENGTH(sizeof(rtmsg))) || h->nlmsg_type != RTM_NEWROUTE ||
       h->nlmsg_len > n || h->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg))) return 0;
+  if (reinterpret_cast<rtmsg*>(NLMSG_DATA(h))->rtm_type != RTN_UNICAST) return 0;
+  routed = true;
   int len = static_cast<int>(RTM_PAYLOAD(h));
   for (auto* a = RTM_RTA(NLMSG_DATA(h)); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
     if (a->rta_type == RTA_GATEWAY && RTA_PAYLOAD(a) == 4) {
@@ -90,19 +93,20 @@ NetIfInfo net_if_info() {
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
   if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[3];  // address, subnet mask and gateway, all in network order
+    uint32_t entry[4];  // address, mask, gateway and default route presence in network order
     while (fread(entry, sizeof entry, 1, f) == 1) {
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
       info.gateway = entry[2];
+      info.has_default = entry[3] != 0;
       fclose(f);
       return info;
     }
     fclose(f);
-    // The panel has not caught up with a handover. configd requires a
-    // complete address, mask and destination for each IPv4 record.
-    return {};
   }
+  // A stacked CLAT link can supply IPv4 while LinkProperties lists only
+  // the parent IPv6 link. Match the actual source on Linux in that case
+  // and during handover. Never borrow a different interface's prefix.
   bool found = false;
   ifaddrs* list = nullptr;
   if (!getifaddrs(&list)) {
@@ -116,7 +120,7 @@ NetIfInfo net_if_info() {
     freeifaddrs(list);
   }
   if (!found) return {};
-  info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr);
+  info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr, info.has_default);
   return info;
 }
 
@@ -224,21 +228,20 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   std::vector<uint8_t> out;
-  constexpr int32_t kRouteFlags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
-  const bool want_flags = (op != 2 && op != 10) || (kRouteFlags & flags_arg) != 0;
-  if (want_flags && info.addr && info.gateway && (af == 0 || af == 2)) {
+  const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
+  const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
+  if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
     const bool v2 = (op == 7);
     constexpr size_t kHdrLen = 92;
-    constexpr size_t kMsgLen = kHdrLen + 48;  // DST + GATEWAY + NETMASK (3 x sockaddr_in)
-    out.resize(kMsgLen, 0);
+    const size_t gwlen = info.gateway ? 16 : 20;  // sockaddr_in or sockaddr_dl
+    out.resize(kHdrLen + 16 + gwlen + 16, 0);
     uint8_t* m = out.data();
-    uint16_t msglen16 = static_cast<uint16_t>(kMsgLen);
+    uint16_t msglen16 = static_cast<uint16_t>(out.size());
     memcpy(m + 0, &msglen16, 2);
     m[2] = 5;                             // RTM_VERSION
     m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
     uint16_t idx = 4;                     // en0
     memcpy(m + 4, &idx, 2);
-    int32_t flags = kRouteFlags;
     memcpy(m + 8, &flags, 4);
     int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
     memcpy(m + 12, &addrs, 4);
@@ -247,8 +250,17 @@ Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) 
       memcpy(m + 16, &refcnt, 4);
     }
     put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
-    put_sin(m + kHdrLen + 16, info.gateway);        // GATEWAY
-    put_sin(m + kHdrLen + 32, 0);         // NETMASK: 0.0.0.0
+    uint8_t* gw = m + kHdrLen + 16;
+    if (info.gateway) {
+      put_sin(gw, info.gateway);
+    } else {
+      // A direct route names the link in RTA_GATEWAY without RTF_GATEWAY.
+      gw[0] = static_cast<uint8_t>(gwlen);
+      gw[1] = 18;  // AF_LINK
+      memcpy(gw + 2, &idx, 2);
+      gw[4] = 6;   // IFT_ETHER
+    }
+    put_sin(gw + gwlen, 0);              // NETMASK: 0.0.0.0
   }
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -418,6 +430,33 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
   switch (cmd) {
     case 0xc0206911u:  // SIOCGIFFLAGS
       return answer(static_cast<int16_t>(lo ? 0x8049 : net_if_info().flags()));
+    case 0xc0206922u: {  // SIOCGIFDSTADDR: Ethernet is not point-to-point
+      if (!lo) { *out = Sys::fail(d::EADDRNOTAVAIL_); return true; }
+      uint8_t sa[16];
+      put_sin(sa, htonl(0x7f000001));
+      return answer(sa);
+    }
+    case 0xc030694cu: {  // SIOCGIFINFO_IN6, in6_ondireq (bsd/netinet6/nd6.h)
+      struct NdInfo {
+        uint32_t link_mtu, max_mtu, base_reachable, reachable, retrans, flags;
+        int32_t recalc;
+        uint8_t hop_limit, received_ra, collisions, pad;
+      };
+      static_assert(sizeof(NdInfo) == 32);
+      uint32_t link = static_cast<uint32_t>(mtu);
+      return answer(NdInfo{link, link, 30000, 30000, 1000, 1, 0, 64, 0, 0, 0});
+    }
+    // The host already owns protocol attachment and autoconfiguration.
+    // Acknowledge configd's setup requests only for these two interfaces.
+    case 0xc0206950u:  // SIOCPROTOATTACH
+    case 0xc0206926u:  // SIOCAUTOADDR
+    case 0xc0206928u:  // SIOCARPIPLL
+    case 0xc080696eu:  // SIOCPROTOATTACH_IN6_64
+    case 0xc0806982u: {  // SIOCLL_START_64
+      uint8_t request[128];
+      *out = copy_in(request, arg, (cmd >> 16) & 0x1fff) ? Sys::ok() : Sys::fail(d::EFAULT_);
+      return true;
+    }
     case 0xc0206921u:  // SIOCGIFADDR
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
