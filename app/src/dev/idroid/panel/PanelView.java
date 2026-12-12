@@ -57,6 +57,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * every watch is about as large as the largest is in the hand, and sharp.
      */
     private final boolean watch;
+    private final boolean mac;
     private static final float WATCH_FILL = 0.70f;
     static final float WATCH_CORNER = 0.2f;
     private volatile float pixelScale;  // this screen's pixels for one of the panel's
@@ -95,6 +96,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long READY_AT_LATEST_MS = 120_000;
     /** A watch's system has nothing of ours in it to say so: it is taken to be up this long after it is there. */
     private static final long WATCH_READY_MS = 45_000;
+    /** macOS fades in as soon as WindowServer draws its first frame, or after this fallback. */
+    private static final long MAC_READY_MS = 12_000;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
@@ -175,10 +178,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     PanelView(Context context) {
         super(context);
         Device device = Device.current(context);
-        defaultAspect = device.aspect;
         watch = device == Device.WATCH;
+        mac = device == Device.MAC;
+        if (mac) {
+            int[] geom = Device.macPanelGeometry(context);
+            defaultAspect = (float) geom[0] / geom[1];
+        } else {
+            defaultAspect = device.aspect;
+        }
+        readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         zoomButton = device == Device.PAD ? new ZoomButton(context) : null;
-        readyAtLatest = watch ? WATCH_READY_MS : READY_AT_LATEST_MS;
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -682,6 +691,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** iOS is there with its Home Screen (or should be by now). Holds lock. */
     private boolean up(long now) {
+        if (mac) return connected && (DisplayLink.frames() + linkFrames > 0 || now - connectedAt >= readyAtLatest);
         return connected && (ready || now - connectedAt >= readyAtLatest);
     }
 
@@ -853,6 +863,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (the Home indicator's, the status bar's) on any phone's screen.
      */
     private float atRim(float py) {
+        if (mac) return py;
         android.util.DisplayMetrics m = getResources().getDisplayMetrics();
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
