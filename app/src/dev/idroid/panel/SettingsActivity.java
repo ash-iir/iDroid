@@ -44,6 +44,17 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
+    private final BootDiagnostics diagnostics = new BootDiagnostics();
+
+    @Override protected void onStart() {
+        super.onStart();
+        diagnostics.resume();
+    }
+
+    @Override protected void onStop() {
+        diagnostics.pause();
+        super.onStop();
+    }
     private boolean checking, collecting;
 
     @Override
@@ -147,21 +158,23 @@ public final class SettingsActivity extends Activity {
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
+        Device current = Device.current(this);
         for (Device d : Device.values()) {
-            boolean now = d == Device.current(this);
+            boolean now = d == current;
             String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
             row(g, d.name, detail, v -> { if (!now) switchTo(d); });
         }
-        if (Device.current(this) == Device.PHONE) {
-            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail), v -> InstallActivity.pick(this));
+        if (current.ios()) {
+            row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
+                    v -> InstallActivity.pick(this));
         }
-        if (Device.current(this) == Device.PHONE && MainActivity.hasPip(this)) {
+        if (current == Device.PHONE && MainActivity.hasPip(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             boolean on = prefs.getBoolean(MainActivity.PIP, false);
             row(g, getString(R.string.settings_pip), getString(on ? R.string.settings_pip_on : R.string.settings_pip_off),
                     v -> { prefs.edit().putBoolean(MainActivity.PIP, !on).apply(); render(); });
         }
-        if (Device.current(this) == Device.WATCH) {
+        if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
             row(g, getString(R.string.settings_watch_charger),
@@ -181,6 +194,7 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
+        row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));

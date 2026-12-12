@@ -76,10 +76,12 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        watch = Device.current(this) == Device.WATCH;
+        Device device = Device.current(this);
+        watch = device == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
-        if (!watch) homeReady = new HomeReady(this, panel);
+        if (device.ios()) homeReady = new HomeReady(this, panel);
         if (watch) setContentView(withWatchCase(panel));
+        else if (device == Device.PAD) setContentView(panel.withZoomButton());
         else {
             setContentView(panel);
             if (hasPip(this)) panel.onLayout(this::updatePip);
@@ -290,7 +292,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean wantsPip() {
-        return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
+        return Device.current(this) == Device.PHONE && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
     }
 
     // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
@@ -396,7 +398,10 @@ public final class MainActivity extends Activity {
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
+            BootStats previous = Kernel.stats;
             Kernel.State state = Kernel.boot(app);
+            BootStats current = Kernel.stats;
+            panel.observe(startLink, current, previous != current);
             int port = Kernel.panelPort;
             if (state != Kernel.State.FAILED && port > 0) {
                 startLink.start(port);
@@ -470,6 +475,7 @@ public final class MainActivity extends Activity {
     private final Runnable volumePoll = new Runnable() {
         @Override
         public void run() {
+            panel.sampleFrames();
             float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
             if (!landing && (sentVolume < 0 || Math.abs(v - sentVolume) > 0.5f / maxVolume)) {
@@ -522,6 +528,7 @@ public final class MainActivity extends Activity {
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
+        panel.sampleFrames();
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
