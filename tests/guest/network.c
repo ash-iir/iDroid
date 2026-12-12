@@ -30,7 +30,8 @@ static int interfaces(void) {
   for (struct ifaddrs* i = list; i; i = i->ifa_next) {
     if (!i->ifa_addr) continue;
     if (!strcmp(i->ifa_name, "lo0") && i->ifa_addr->sa_family == AF_INET)
-      loop = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+      loop = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+             i->ifa_dstaddr && ((struct sockaddr_in*)i->ifa_dstaddr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
     if (strcmp(i->ifa_name, "en0")) continue;
     if (i->ifa_addr->sa_family == AF_LINK) link = 1;
     if (i->ifa_addr->sa_family == AF_INET) {
@@ -96,8 +97,45 @@ static int routing_socket(void) {
   int bad = waitpid(child, &status, 0) != child || status || poll(&ready, 1, 3000) != 1 ||
             read(fd, query, sizeof query) != sizeof query || !(query[8] & 0x40) ||
             memcmp(query + 16, &child, sizeof child);
+  // A full acknowledgement queue must fail instead of silently dropping a reply.
+  int i = 0;
+  while (i < 8192 && write(fd, query, sizeof query) == sizeof query) ++i;
+  bad |= i == 8192 || (errno != EAGAIN && errno != ENOBUFS);
   close(fd);
   printf("routing socket: %s\n", bad ? "failed" : "ok");
+  return bad;
+}
+
+// so_cinforeq64 in Darwin's sys/socket_private.h.
+struct ConnInfo {
+  uint32_t cid, flags, index;
+  int32_t error;
+  void* src;
+  uint32_t src_len, pad;
+  void* dst;
+  uint32_t dst_len, aux_type;
+  void* aux;
+  uint32_t aux_len, pad2;
+};
+
+// A bound TCP port without a listener reliably refuses the connection.
+static int refused(void) {
+  int server = socket(AF_INET, SOCK_STREAM, 0), fd = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t size = sizeof addr;
+  struct pollfd ready = {fd, POLLOUT, 0};
+  struct ConnInfo info = {};
+  int error = 0;
+  socklen_t len = sizeof error;
+  int bad = server < 0 || fd < 0 || bind(server, (struct sockaddr*)&addr, size) ||
+            getsockname(server, (struct sockaddr*)&addr, &size) || fcntl(fd, F_SETFL, O_NONBLOCK) ||
+            connect(fd, (struct sockaddr*)&addr, size) != -1 || errno != EINPROGRESS ||
+            poll(&ready, 1, 3000) != 1 || ioctl(fd, 0xc0407398ul, &info) != -1 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error != ECONNREFUSED ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error;
+  if (server >= 0) close(server);
+  if (fd >= 0) close(fd);
+  printf("pending connection error: %s\n", bad ? "failed" : "ok");
   return bad;
 }
 
@@ -110,7 +148,7 @@ int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener() | interfaces() | routing_socket();
+            listener() | interfaces() | routing_socket() | refused();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -184,6 +222,11 @@ static int listener(void) {
   char buf[8];
   struct pollfd p = {s, POLLIN, 0};
   int bad = write(c, "ping", 4) != 4 || poll(&p, 1, 2000) != 1 || read(s, buf, sizeof buf) != 4 || memcmp(buf, "ping", 4);
+  struct sockaddr_in dst;
+  struct ConnInfo info = {.dst = &dst, .dst_len = sizeof dst};
+  bad |= ioctl(c, 0xc0407398ul, &info) || info.index != 1 || info.error || !(info.flags & 2) ||
+         info.src_len != sizeof dst || info.dst_len != sizeof dst || dst.sin_family != AF_INET ||
+         dst.sin_port != addr.sin_port || dst.sin_addr.s_addr != addr.sin_addr.s_addr;
   printf("TCP listen: %s\n", bad ? "failed" : "ok");
   close(s);
   close(c);

@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <ifaddrs.h>
 #include <linux/rtnetlink.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -26,7 +27,6 @@ namespace d = idroid::darwin;
 
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
-  bool has_mask = false;
   int flags() const { return addr ? 0x8863 : 0x8822; }
 };
 
@@ -94,24 +94,28 @@ NetIfInfo net_if_info() {
     while (fread(entry, sizeof entry, 1, f) == 1) {
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
-      info.has_mask = true;
       info.gateway = entry[2];
-      break;
+      fclose(f);
+      return info;
     }
     fclose(f);
-    return info;
+    // The panel has not caught up with a handover. configd requires a
+    // complete address, mask and destination for each IPv4 record.
+    return {};
   }
+  bool found = false;
   ifaddrs* list = nullptr;
   if (!getifaddrs(&list)) {
     for (auto* i = list; i; i = i->ifa_next) {
       if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask ||
           reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr != info.addr) continue;
+      found = true;
       info.mask = reinterpret_cast<sockaddr_in*>(i->ifa_netmask)->sin_addr.s_addr;
-      info.has_mask = true;
       break;
     }
     freeifaddrs(list);
   }
+  if (!found) return {};
   info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr);
   return info;
 }
@@ -144,7 +148,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   out.reserve(512);
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
-                       uint32_t ip_be, uint32_t mask_be, bool has_brd, bool has_mask) {
+                       uint32_t ip_be, uint32_t mask_be, bool has_brd) {
     if (idx_filter && idx_filter != index) return;
     // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
     const bool v2 = (op == 6);
@@ -183,7 +187,9 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
     if (has_ipv4 && (af == 0 || af == 2)) {  // AF_UNSPEC or AF_INET
       // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
-      const size_t amsg_len = 20 + 16 + (has_mask ? 16 : 0) + (has_brd ? 16 : 0);
+      // configd reads the destination on loopback as well as the broadcast
+      // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
+      constexpr size_t amsg_len = 20 + 3 * 16;
       size_t abase = out.size();
       out.resize(abase + amsg_len, 0);
       uint8_t* a = out.data() + abase;
@@ -191,22 +197,21 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
       memcpy(a + 0, &alen16, 2);
       a[2] = 5;     // RTM_VERSION
       a[3] = 0x0c;  // RTM_NEWADDR
-      int32_t aaddrs = (has_mask ? 0x04 : 0) | 0x20 | (has_brd ? 0x80 : 0);  // RTA_NETMASK | RTA_IFA | RTA_BRD
+      int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
       memcpy(a + 4, &aaddrs, 4);
       int32_t aflags = 0;
       memcpy(a + 8, &aflags, 4);
       memcpy(a + 12, &index, 2);
-      uint8_t* sa = a + 20;
-      if (has_mask) { put_sin(sa, mask_be); sa += 16; }
-      put_sin(sa, ip_be);
-      if (has_brd) put_sin(sa + 16, ip_be | ~mask_be);
+      put_sin(a + 20, mask_be);
+      put_sin(a + 36, ip_be);
+      put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
     }
   };
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
-            htonl(0x7f000001u), htonl(0xff000000u), false, true);
+            htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, info.flags(), 1500, kEn0Mac, 6,
-            info.addr != 0, info.addr, info.mask, info.has_mask && info.mask != UINT32_MAX, info.has_mask);
+            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -340,7 +345,55 @@ Sys interface_list(uint64_t arg) {
   return copy_out(arg, &len, sizeof len) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
+bool net_loopback(const sockaddr_storage& addr);
+
+// SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
+// describe established Internet peers. Linux exposes a pending error through
+// SO_ERROR just once. Leave it to the guest, even on a failed async connect.
+Sys connection_info(int fd, uint64_t arg) {
+  struct Request {
+    uint32_t cid, flags, index;
+    int32_t error;
+    uint64_t src;
+    uint32_t src_len, pad;
+    uint64_t dst;
+    uint32_t dst_len, aux_type;
+    uint64_t aux;
+    uint32_t aux_len, pad2;
+  } req;
+  static_assert(sizeof req == 64);
+  if (!copy_in(&req, arg, sizeof req)) return Sys::fail(d::EFAULT_);
+  sockaddr_storage src{}, dst{};
+  socklen_t slen = sizeof src, dlen = sizeof dst;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&src), &slen)) return Sys::fail(d::err(errno));
+  if (src.ss_family != AF_INET && src.ss_family != AF_INET6) return Sys::fail(d::ENOTSUP_);
+  if (getpeername(fd, reinterpret_cast<sockaddr*>(&dst), &dlen)) return Sys::fail(d::err(errno));
+  pollfd pending{fd, 0, 0};
+  if (poll(&pending, 1, 0) < 0) return Sys::fail(d::err(errno));
+  if (pending.revents & POLLERR) return Sys::fail(d::ENOTSUP_);
+  req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
+  req.index = net_loopback(dst) ? 1 : 4;
+  req.error = 0;
+  req.aux_type = req.aux_len = 0;
+  auto address = [](sockaddr_storage& sa, socklen_t size, uint64_t ptr, uint32_t& len) {
+    auto* bytes = reinterpret_cast<uint8_t*>(&sa);
+    uint8_t family = sa.ss_family == AF_INET ? 2 : 30;
+    bytes[0] = static_cast<uint8_t>(size);
+    bytes[1] = family;
+    if (ptr && len && !copy_out(ptr, bytes, std::min(size, len))) return false;
+    len = size;
+    return true;
+  };
+  if (!address(src, slen, req.src, req.src_len) || !address(dst, dlen, req.dst, req.dst_len) ||
+      !copy_out(arg, &req, sizeof req)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
 bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+  if (cmd == 0xc0407398u) {
+    *out = connection_info(fd, arg);
+    return true;
+  }
   if ((cmd & 0xff00u) != ('i' << 8)) return false;
   int type;
   socklen_t size = sizeof type;
@@ -368,8 +421,8 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc0206921u:  // SIOCGIFADDR
     case 0xc0206923u:  // SIOCGIFBRDADDR
     case 0xc0206925u: {  // SIOCGIFNETMASK
-      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0, true} : net_if_info();
-      if (!info.addr || (!info.has_mask && cmd != 0xc0206921u) || (lo && cmd == 0xc0206923u)) {
+      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0} : net_if_info();
+      if (!info.addr || (lo && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
       }

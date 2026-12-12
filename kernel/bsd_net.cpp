@@ -818,6 +818,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 }
 }  // namespace
 
+bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
