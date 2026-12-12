@@ -26,6 +26,7 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
+    private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
     private int maxVolume;
@@ -63,6 +64,7 @@ public final class MainActivity extends Activity {
             return;
         }
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        TorchLink.start(this);    // the phone's camera LED, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -77,7 +79,11 @@ public final class MainActivity extends Activity {
         watch = Device.current(this) == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
         if (!watch) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
+        if (watch) setContentView(withWatchCase(panel));
+        else {
+            setContentView(panel);
+            if (hasPip(this)) panel.onLayout(this::updatePip);
+        }
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -92,28 +98,67 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
+    /** A completed back with no left-edge gesture takes iOS Home, or leaves an empty panel. */
     private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+        if (panel.showsIos()) {
+            link.key(PanelLink.USAGE_HOME, true);
+            link.key(PanelLink.USAGE_HOME, false);
+        } else {
+            moveTaskToBack(true);
+        }
+    }
+
+    /**
+     * A back before Android 14, which says nothing of its gesture: the panel saw where the touch
+     * that became it came down (PanelView.takenEdge). From the right edge it is Home, as on
+     * Android 14; from the left edge it is nothing on iOS, as before (the middle of that edge is
+     * iOS's own, PanelView.updateGestureExclusion). With no such touch it is the button's, so
+     * Home, where Android has a back button: where it navigates by gestures, or does not say how,
+     * the gesture was one the panel did not see (begun over a system bar, say) and its edge is
+     * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
+     */
+    private void backUnseen() {
+        if (!panel.showsIos()) {
+            moveTaskToBack(true);
+            return;
+        }
+        int edge = panel.takenEdge();
+        if (edge == PanelView.EDGE_RIGHT || (edge == PanelView.EDGE_NONE && hasBackButton())) backWithoutGesture();
+    }
+
+    /**
+     * Whether Android is known to have a back button. Before Android 10 it always has. From
+     * then on the system's own setting says (config_navBarInteractionMode: 2 is gestures, no
+     * button), read through this activity's resources: the navigation mode is an overlay of the
+     * framework's, which Resources.getSystem() does not have applied. A system that does not
+     * say is not known to have one.
+     */
+    private boolean hasBackButton() {
+        if (Build.VERSION.SDK_INT < 29) return true;
+        int id = getResources().getIdentifier("config_navBarInteractionMode", "integer", "android");
+        return id != 0 && getResources().getInteger(id) != 2;
     }
 
     /**
      * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
      * the finger moves from the moment it takes the gesture, and the panel's finger moves with
      * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
+     * no gesture (the button: onBackInvoked alone, or from Android 16 a gesture of no edge) go
+     * through backWithoutGesture: Home, or with no iOS on the panel, out of the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
                     private boolean following;  // a gesture under way, which iOS takes
+                    private boolean fromLeft;   // a gesture under way from the left edge, taken or not
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        // The left edge alone is iOS's: from the right, and from no edge (the
+                        // button's, as Android 16 tells it), a back ends in backWithoutGesture.
+                        fromLeft = e.getSwipeEdge() == BackEvent.EDGE_LEFT;
+                        following = fromLeft && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
                     @Override
@@ -124,15 +169,16 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
-                        following = false;
+                        following = fromLeft = false;
                     }
 
                     @Override
                     public void onBackInvoked() {
-                        boolean wasFollowing = following;
-                        following = false;
+                        boolean wasFollowing = following, wasFromLeft = fromLeft;
+                        following = fromLeft = false;
                         if (wasFollowing) panel.backEnd(true);
-                        else backWithoutGesture();
+                        // One from the left that iOS did not take is no Home either.
+                        else if (!wasFromLeft || !panel.showsIos()) backWithoutGesture();
                     }
                 });
     }
@@ -141,7 +187,7 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(33)
     private void takeBack() {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-                this::backWithoutGesture);
+                this::backUnseen);
     }
 
     @Override
@@ -149,7 +195,7 @@ public final class MainActivity extends Activity {
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backWithoutGesture();
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) backUnseen();
             return true;
         }
         int usage;
@@ -210,7 +256,7 @@ public final class MainActivity extends Activity {
 
     /** Sticky immersive fullscreen: edge swipes reveal transient bars instead of exiting immediately. */
     private void applyImmersiveMode() {
-        if (isFinishing()) return;
+        if (isFinishing() || isInPictureInPictureMode()) return;
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (Build.VERSION.SDK_INT >= 30) applyImmersiveApi30();
@@ -236,14 +282,94 @@ public final class MainActivity extends Activity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
     }
 
+    static final String PIP = "picture-in-picture";
+    private boolean resumed;
+
+    static boolean hasPip(android.content.Context c) {
+        return c.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private boolean wantsPip() {
+        return getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIP, false);
+    }
+
+    // Use the displayed panel, excluding any letterboxing. The guest keeps its boot geometry.
+    private android.app.PictureInPictureParams pipParams() {
+        android.app.PictureInPictureParams.Builder b = new android.app.PictureInPictureParams.Builder();
+        android.graphics.RectF bounds = new android.graphics.RectF();
+        panel.screen(bounds);
+        if (!bounds.isEmpty()) {
+            int[] xy = new int[2];
+            // Android 13 QPR1 and later add the window origin. On the first 13 release
+            // Shell may instead fall back to the task bounds for an offset split pane.
+            if (Build.VERSION.SDK_INT >= 33) panel.getLocationInWindow(xy);
+            else panel.getLocationOnScreen(xy);
+            bounds.offset(xy[0], xy[1]);
+            android.graphics.Rect source = new android.graphics.Rect();
+            bounds.round(source);
+            // Stay just inside Android's supported interval of 1:2.39 to 2.39:1.
+            int ratio = Math.round(10000f * bounds.width() / bounds.height());
+            b.setAspectRatio(new android.util.Rational(Math.max(4200, Math.min(23800, ratio)), 10000));
+            if (!source.isEmpty()) b.setSourceRectHint(source);
+        }
+        if (Build.VERSION.SDK_INT >= 31) b.setAutoEnterEnabled(wantsPip());
+        return b.build();
+    }
+
+    private void updatePip() {
+        if (Build.VERSION.SDK_INT < 31 || !resumed || panel == null || watch || !hasPip(this)
+                || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        try { setPictureInPictureParams(pipParams()); }
+        catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
+                || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
+        try { enterPictureInPictureMode(pipParams()); }
+        catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
+    }
+
+    private void openCameraLink() {
+        if (camera != null) return;
+        try { camera = new CameraLink(this); }
+        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
+        super.onPictureInPictureModeChanged(small, config);
+        if (panel == null) return;
+        // The panel and audio stay connected until onStop. Release capture while minimized.
+        if (small) {
+            panel.cancelTouches();
+            if (camera != null) { camera.close(); camera = null; }
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (resumed) {
+                openCameraLink();
+                applyImmersiveMode();
+                updatePip();
+            }
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        updatePip();
+        WindowBrightness.apply(this);
         applyImmersiveMode();
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         super.onPause();
@@ -253,6 +379,7 @@ public final class MainActivity extends Activity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            WindowBrightness.apply(this);
             applyImmersiveMode();
         } else {
             View decor = getWindow().peekDecorView();
@@ -287,13 +414,28 @@ public final class MainActivity extends Activity {
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        try { camera = new CameraLink(this); }
-        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        if (!isInPictureInPictureMode()) openCameraLink();
+        haptics = HapticLink.open(this);
         volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
+        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(ringerMode, ringer);
+        startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
     }
+
+    /**
+     * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
+     * silent. A phone with no switch would otherwise be taken for one at silent.
+     */
+    private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        }
+    };
 
     /**
      * A boot that ends after it started: ikernel is up, then its first process, launchd, exits
@@ -378,8 +520,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (camera != null) { camera.close(); camera = null; }
+        if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
         audio.unregisterAudioDeviceCallback(deviceCallback);
+        unregisterReceiver(ringerMode);
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
         link.stop();

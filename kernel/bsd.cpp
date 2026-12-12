@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -23,9 +24,12 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_lock.h"
 #include "bsd_fd.h"
+#include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
+#include "torch.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -124,7 +128,6 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_mode = (raw ? S_IFCHR : S_IFBLK) | 0640;
   st->st_nlink = 1;
   st->st_gid = 5;  // operator
-  st->st_rdev = rdev;
   st->st_ino = 0x300 + (rdev & 0xff) * 2 + raw;
   st->st_blksize = 4096;
 }
@@ -174,6 +177,38 @@ Sys open_camera(int flags, uint8_t stream) {
   return host(fd);
 }
 
+// The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
+// play it on. The app listens while it is on the screen, and the driver opens this each time
+// iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
+// cycle of 16-bit samples, 48000 a second in one channel, taken whole or not at all.
+Sys open_haptic(int flags) {
+  if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (flags & O_ACCMODE) != O_WRONLY)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../haptic.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  // Never waits, the connection included: the caller holds up the audio server.
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  if (err) {
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  // The app leaves with the connection open, and a write to it then is EPIPE: the driver has
+  // asked for that (signal(SIGPIPE, SIG_IGN)), but the guest's sigaction records nothing yet.
+  signal(SIGPIPE, SIG_IGN);
+  return host(fd);
+}
+
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
@@ -197,6 +232,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
     // so nothing else may hold it first.
@@ -204,6 +240,9 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, torch::kDevice))
+    return host(torch::open_device(lflags & O_ACCMODE, (lflags & O_CLOEXEC) != 0,
+                                   (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -218,6 +257,17 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   uint32_t rdev;
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
+    d::stat_from_linux(st, gp<d::stat64_>(out));
+    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
+    return Sys::ok();
+  }
+  if (r != 0 && errno == ENOENT && !strcmp(host_path, torch::kDevice)) {
+    memset(&st, 0, sizeof st);
+    st.st_mode = S_IFCHR | 0666;
+    st.st_nlink = 1;
+    st.st_ino = 0x3fe;
+    st.st_rdev = 0x0f01;
+    st.st_blksize = 4096;
     d::stat_from_linux(st, gp<d::stat64_>(out));
     return Sys::ok();
   }
@@ -318,7 +368,17 @@ Sys do_fcntl(const uint64_t* a) {
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
-    case 4: return host(fcntl(fd, F_SETFL, d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND)));
+    case 4: {
+      int cur = fcntl(fd, F_GETFL);
+      if (cur < 0) return host(cur);
+      int next = d::open_flags_to_linux(static_cast<int>(arg)) & (O_NONBLOCK | O_APPEND);
+      // Preserve Linux's O_DIRECT packet-mode flag on pipes (e.g. /dev/idroid-torch one-way opens).
+      if (cur & O_DIRECT) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) next |= O_DIRECT;
+      }
+      return host(fcntl(fd, F_SETFL, next));
+    }
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
@@ -347,48 +407,8 @@ Sys do_fcntl(const uint64_t* a) {
       return Sys::ok();
     case 7: case 8: case 9:      // F_GETLK, F_SETLK, F_SETLKW
     case 10: case 93:            // F_SETLKWTIMEOUT, F_OFD_SETLKWTIMEOUT
-    case 90: case 91: case 92: { // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK
-      // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
-      struct DFlock { int64_t start, len; int32_t pid; int16_t type, whence; } df;
-      if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
-      memcpy(&df, gp<uint8_t>(arg), sizeof df);
-      bool ofd = cmd >= 90;
-      struct flock64 lf {};
-      lf.l_type = df.type == 1 ? F_RDLCK : df.type == 3 ? F_WRLCK : F_UNLCK;
-      lf.l_whence = df.whence;
-      lf.l_start = df.start;
-      lf.l_len = df.len;
-      lf.l_pid = 0;
-      int lcmd = cmd == 7 ? F_GETLK64 : cmd == 8 ? F_SETLK64 : cmd == 9 ? F_SETLKW64
-               : cmd == 90 ? F_OFD_SETLK : cmd == 91 ? F_OFD_SETLKW : F_OFD_GETLK;
-      (void)ofd;
-      if (cmd == 10 || cmd == 93) {
-        // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
-        // try, and try again every 5 ms until the time is up.
-        struct { int64_t sec, nsec; } to;
-        if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
-        memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
-        int64_t left_ms = to.sec * 1000 + to.nsec / 1000000;
-        lcmd = cmd == 10 ? F_SETLK64 : F_OFD_SETLK;
-        for (;;) {
-          if (fcntl(fd, lcmd, &lf) == 0) return Sys::ok();
-          if (errno != EAGAIN && errno != EACCES) return Sys::fail(d::err(errno));
-          if (left_ms <= 0) return Sys::fail(d::ETIMEDOUT_);
-          usleep(5000);
-          left_ms -= 5;
-        }
-      }
-      if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
-      if (cmd == 7 || cmd == 92) {
-        df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;
-        df.whence = lf.l_whence;
-        df.start = lf.l_start;
-        df.len = lf.l_len;
-        df.pid = lf.l_pid;
-        memcpy(gp<uint8_t>(arg), &df, sizeof df);
-      }
-      return Sys::ok();
-    }
+    case 90: case 91: case 92:    // F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK
+      return do_fcntl_lock(fd, cmd, arg);
     case 95:   // F_SETCONFINED: the fd stays in this process (no effect here)
       return Sys::ok();
     case 96:   // F_GETCONFINED
@@ -921,6 +941,34 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   _exit(status);
 }
 
+// The eventlink traps answer as libsystem_kernel unpacks them: the count in the low 56
+// bits, the kern_return_t in the high 8 (and never an errno).
+Sys eventlink_result(uint64_t kr, uint64_t count) {
+  return Sys::ok(kr << 56 | (count & 0x00FFFFFFFFFFFFFFull));
+}
+
+// (port, wait count, [signal count,] deadline, clock id, option): a deadline in mach
+// absolute time, 0 for none; MELSW_OPTION_NO_WAIT (1) does not wait at all.
+Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
+  const uint64_t deadline = a[signal ? 3 : 2], option = a[signal ? 5 : 4];
+  int64_t timeout_ns = -1;
+  if (option & 1) {
+    timeout_ns = 0;
+  } else if (deadline) {
+    const uint64_t now = commpage::absolute_time();
+    if (deadline <= now) {
+      timeout_ns = 0;
+    } else {
+      const unsigned __int128 ns = static_cast<unsigned __int128>(deadline - now) * commpage::kTimebaseNumer /
+                                   commpage::kTimebaseDenom;
+      timeout_ns = ns > INT64_MAX ? -1 : static_cast<int64_t>(ns);
+    }
+  }
+  uint64_t count = a[1];
+  uint64_t kr = ipc::eventlink_wait(static_cast<uint32_t>(a[0]), &count, signal, timeout_ns);
+  return eventlink_result(kr, count);
+}
+
 }  // namespace
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
@@ -933,6 +981,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_write: case B_write_nocancel: {
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       {
         Sys route_res;
         if (net_route_write(static_cast<int>(a[0]), a[1], a[2], &route_res))
@@ -964,9 +1013,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_pwritev: case B_pwritev_nocancel:
       return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+    case B_guarded_write_np:
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+    case B_guarded_writev_np:
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
+      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -980,6 +1033,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_writev: case B_writev_nocancel: {
+      if (torch::is_inherited_writable(static_cast<int>(a[0]))) return Sys::fail(d::EPERM_);
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
@@ -1071,6 +1125,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
         d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
         return Sys::ok();
       }
       d::apply_guest_mode(st, hp, fd);
@@ -1112,6 +1167,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
+      if (!strcmp(hp, torch::kDevice)) {
+        int mode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
+        return (mode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+      }
       return host(access(hp, static_cast<int>(n == B_access ? a[1] : a[2]) & 7));
     }
     case B_access_extended: {
@@ -1303,22 +1362,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_madvise: {
-      // MADV_ZERO (11): exactly [addr, addr+len) reads as zeroes afterwards (xzm relies
-      // on it). Whole host pages inside the range are dropped (anonymous private memory
-      // comes back zero); the rest is cleared by hand.
+      // MADV_ZERO (11): every guest page the range touches reads as zeroes afterwards, or the
+      // call fails and malloc and WebKit clear the memory themselves. WebKit asks whether the
+      // kernel knows this advice by giving it for a page it mapped PROT_NONE.
       if (a[2] == 11 && a[1]) {
-        uint64_t lo = a[0], hi = a[0] + a[1];
-        if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
-        memobj::prepare_write(lo, a[1]);
-        uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
-        if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
-        } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+        if (!vm::range_in_guest(a[0], a[1])) return Sys::fail(d::EINVAL_);
+        const uint64_t lo = vm::round_down(a[0]);
+        switch (memobj::zero(lo, vm::round_up(a[0] + a[1]) - lo)) {
+          case 0: break;
+          case 2: return Sys::fail(d::EPERM_);    // KERN_PROTECTION_FAILURE
+          case 6: return Sys::fail(d::ENOMEM_);   // KERN_RESOURCE_SHORTAGE
+          case 8: return Sys::fail(d::ENOTSUP_);  // KERN_NO_ACCESS
+          default: return Sys::fail(d::EINVAL_);  // KERN_INVALID_ADDRESS
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
@@ -1358,11 +1413,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1566,10 +1617,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::fail(d::ETIMEDOUT_);
     }
     case B_gettid: {
-      // gettid(uid*, gid*): per-thread credentials; none set
-      if (a[0]) { int32_t m = -1; memcpy(gp<uint8_t>(a[0]), &m, 4); }
-      if (a[1]) { int32_t m = -1; memcpy(gp<uint8_t>(a[1]), &m, 4); }
-      return Sys::fail(d::ESRCH_);
+      // gettid(uid*, gid*): the real ids of the identity the calling thread assumed (settid).
+      // A thread that assumed none has none to give: ESRCH, and neither pointer is written, as
+      // XNU's gettid (bsd/kern/kern_prot.c). Otherwise each id is copied out. An address that
+      // is not the guest's is EFAULT here, on purpose: XNU's suword fails with -1, which its
+      // arm64 dispatch takes as ERESTART and runs the call again, so the caller never gets
+      // past it; EFAULT lets it go on.
+      if (!proc::assumed_identity()) return Sys::fail(d::ESRCH_);
+      const proc::Cred& cr = proc::cred();
+      if (!copy_out(a[0], &cr.ruid, sizeof cr.ruid) || !copy_out(a[1], &cr.rgid, sizeof cr.rgid))
+        return Sys::fail(d::EFAULT_);
+      return Sys::ok();
     }
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
@@ -1583,6 +1641,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);
     case B_kdebug_trace64: case B_kdebug_trace: case B_kdebug_trace_string: return Sys::ok();
     case B_kdebug_typefilter: return Sys::fail(d::EINVAL_);
     case B_terminate_with_payload: case B_abort_with_payload: {

@@ -28,7 +28,8 @@ same thing as adb's shell user, for development.
 
 | Path | What |
 | --- | --- |
-| `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
+| `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
+| `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
 | `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
@@ -40,8 +41,8 @@ same thing as adb's shell user, for development.
 
 The sources themselves are not in this repository: `scripts/gpu-sources.sh` clones them
 into `work/src` (ignored) at the commits the patches are against and applies the patches.
-Work on them there; `scripts/gpu-sources.sh save` writes the changes back to
-`gpu/patches`, which is what gets committed.
+Work on them there, in commits; `scripts/gpu-sources.sh save` writes the commits back to
+`gpu/patches`, which is what gets committed ([The patches](#the-patches)).
 
 ## Requirements
 
@@ -199,9 +200,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
-`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time;
+Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
+(`the display: N frames to the app`), and `adb shell input swipe` drags
+([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
+
+`gpu-host -v` (the default) logs once a second per client its calls and the GPU's time,
+and each second's frames from the compositor's swap to the window's picture (the frame hint);
 `HOST_FLAGS=--trace` a line per command buffer; `kill -USR1` of the host dumps its rings
-and queues to its log.
+and queues to its log. In the line of calls, `asleep for completions` is no load and no
+stall by itself: the process's completion thread sleeps in that call (`4/0x107`) until a
+command buffer completes, so it takes about a second of every second at any frame rate.
+`--no-frame-hint` runs the host with no performance hint session
+(`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
+long: compare the two on a phone whose governor holds its CPUs slow.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -251,13 +262,13 @@ one per line, which replaces the host's `-v` for that boot.
 - Where a boot ends at a lock screen: `scripts/panel.sh wake sleep 1.5 swipe 0.5 0.995
   0.5 0.35 0.2` unlocks.
 
-## In-place attachment reads (`metal2vulkan.patch`)
+## In-place attachment reads (`gpu/patches/metal2vulkan`)
 
 On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840 and
 Mali-G715), `metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's
 own-inputs `VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core
 Animation's compositor (0 differing pixels on App Library against the copy-form reference,
-down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing
+down from ~73,662) relies on four fixes in `gpu/patches/metal2vulkan`: clearing
 `DontCare` colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`
 (and skipping per-draw in-pass barriers beyond the load-to-first-read barrier when it is
 active), emitting an explicit load-to-first-read `BY_REGION` barrier, and using a
@@ -267,12 +278,18 @@ split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
-`metal2vulkan.patch` makes five optional features per-device instead of part of the
+`gpu/patches/metal2vulkan` makes five optional features per-device instead of part of the
 required floor (`robustImageAccess2`, `shaderClipDistance`,
 `shaderTessellationAndGeometryPointSize`, `multiViewport`,
-`vertexPipelineStoresAndAtomics`) and keeps `VK_EXT_external_memory_host` pointer imports
-restricted to `HOST_COHERENT` memory types so cross-process IOSurface transfers continue
-through `reims-vgpu`'s Vulkan-mapped copy fallback.
+`vertexPipelineStoresAndAtomics`) and allows `VK_EXT_external_memory_host` pointer imports
+to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHED`) on
+`aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
+and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
+ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
+aliases). `gpu/patches/reims-vgpu` extends `EscapedCopies` `use_heap` declarations to
+direct non-coherent imports so escaped GPU-address-only accesses receive submission flush
+and completion invalidate without CPU copy-in. All other platforms and drivers keep the
+`HOST_COHERENT`-only requirement and copy fallback.
 
 See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
@@ -313,6 +330,46 @@ runs the bundle against the library in one process: the model `kernel/gpu.cpp` a
 wants Mesa's KosmicKrisp driver beside the executable (`libvulkan_kosmickrisp.dylib`,
 `libvulkan.1.dylib`), and its build wants `ld.lld` and `lld-link` on the path (the NDK
 has them).
+
+## The patches
+
+`gpu/patches/NAME/` is this tree's changes to one upstream source as a series:
+`NNNN-subject.patch`, each one change with its reason (`git format-patch`'s, applied in order by
+`git am`). In `work/src/NAME` the series is the branch `idroid`: the pinned commit, then what
+`prepare.sh` does to it where there is one, then a commit for each patch.
+`refs/idroid/base` names the commit the series starts after.
+
+```sh
+scripts/gpu-sources.sh          # says whether each working copy matches its patches; applies them
+                                # anew where they or the pin changed and the copy holds no work
+scripts/gpu-sources.sh save     # the working copy's commits -> gpu/patches/NAME (commit those)
+```
+
+- **A new change** is a new commit on `idroid`, its message saying what and why, with a
+  `Signed-off-by:` and an `Upstream-Status:` line (below). Then `save`.
+- **A change to an existing patch** goes into that patch's commit:
+  `git commit --fixup=<its commit>`, then `git rebase -i --autosquash refs/idroid/base`. Then
+  `save`; only the patches that changed are written again.
+- **A newer upstream commit:** change the source's line in `gpu/sources.lock` and run
+  `scripts/gpu-sources.sh`. It fetches
+  the commit, prepares it and applies the series three-way. Where a patch no longer applies,
+  `git am` stops at that patch with the conflict in the files: resolve it, `git am --continue`,
+  and `save` once the series is through. A patch upstream has taken whole is left out, and the
+  script says so: `save` then drops it from `gpu/patches`.
+- **A patch sent upstream:** each patch's message ends with `Upstream-Status:` `Pending` (not
+  sent), `Submitted <url>`, or `Inappropriate [why]` (iDroid's alone, as the first of
+  `reims-vgpu`'s). Once upstream has it, delete the patch and move the pin past it.
+
+The patches of a source apply in order, and a later one may build on an earlier one's lines:
+`iDroid:` in a message names the commit of this repository (and its pull request) the change came
+with. What `save` writes does not depend on whose git writes it, so a patch's file changes only
+where its commit does.
+
+`scripts/test-gpu-patches.sh` checks the series as commits, in working copies of its own
+(`build/gpu-patches`): that they apply and read as a `save` would write them, and that each commit
+compiles by itself (`cargo check` of metal2vulkan's translator and runtime and of reims-vgpu's
+Vulkan and graphics crates, on a Linux host). The `GPU patches` workflow runs it where the
+patches, the pins or these scripts change.
 
 ## Licenses
 
