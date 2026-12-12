@@ -4,7 +4,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +20,87 @@
 
 enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
 
+// Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
+// The iOS SDK omits the routing headers. No external connection is required.
+static int interfaces(void) {
+  struct ifaddrs* list;
+  if (getifaddrs(&list)) { perror("getifaddrs"); return 1; }
+  int loop = 0, link = 0, bad = 0;
+  uint32_t ip = 0, mask = 0;
+  for (struct ifaddrs* i = list; i; i = i->ifa_next) {
+    if (!i->ifa_addr) continue;
+    if (!strcmp(i->ifa_name, "lo0") && i->ifa_addr->sa_family == AF_INET)
+      loop = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+    if (strcmp(i->ifa_name, "en0")) continue;
+    if (i->ifa_addr->sa_family == AF_LINK) link = 1;
+    if (i->ifa_addr->sa_family == AF_INET) {
+      ip = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr;
+      if (i->ifa_netmask) mask = ((struct sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr;
+    }
+  }
+  freeifaddrs(list);
+  unsigned index = if_nametoindex("en0");
+  bad |= !link || !loop || index != 4 || if_nametoindex("lo0") != 1;
+  printf("interfaces: lo0 %d en0 %u addr %08x mask %08x\n", loop, index, ntohl(ip), ntohl(mask));
+
+  const char* key = "net.link.generic.system.ifcount";
+  int mib[6] = {0}, expected[] = {4, 18, 0, 1, 1}, count = 0;
+  size_t len = sizeof count, n = 6;
+  bad |= sysctlbyname(key, &count, &len, NULL, 0) || count != 4;
+  bad |= sysctlnametomib(key, mib, &n) || n != 5 || memcmp(mib, expected, sizeof expected);
+  int all[] = {4, 18, 0, 3, 0, 1};
+  unsigned char data[360] = {};
+  len = 0;
+  bad |= sysctl(all, 6, NULL, &len, NULL, 0) || len != sizeof data;
+  len = sizeof data;
+  bad |= sysctl(all, 6, data, &len, NULL, 0) || len != sizeof data ||
+         memcmp(data, "lo0", 4) || memcmp(data + 180, "en0", 4);
+  int route[] = {CTL_NET, PF_ROUTE, 0, AF_INET, 2, 2};
+  len = sizeof data;
+  bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && (len != 140 || data[4] != index));
+  if (len == 140) printf("default gateway %u.%u.%u.%u\n", data[112], data[113], data[114], data[115]);
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return 1;
+  struct __attribute__((packed)) { int32_t size; void* buf; } conf = {47, data};
+  memset(data, 0xaa, sizeof data);
+  bad |= ioctl(fd, 0xc00c6924ul, &conf) || conf.size != 32 || memcmp(data, "lo0", 4) || data[32] != 0xaa;
+  conf.size = sizeof data;
+  bad |= ioctl(fd, 0xc00c6924ul, &conf) || conf.size != (ip ? 64 : 32);
+  if (ip) bad |= memcmp(data + 32, "en0", 4) || memcmp(data + 52, &ip, sizeof ip);
+  memset(data, 0, sizeof data);
+  memcpy(data, "en0", 3);
+  bad |= ioctl(fd, 0xc02c6938ul, data) || data[16] != 0x20;
+  if (mask) bad |= ioctl(fd, 0xc0206925ul, data) || memcmp(data + 20, &mask, 4);
+  close(fd);
+  printf("interface queries: %s\n", bad ? "failed" : "ok");
+  return bad;
+}
+
+// A route reply follows the socket through dup and fork, including after the
+// original descriptor closes. A timeout bounds the test if there is no reply.
+static int routing_socket(void) {
+  int orig = socket(PF_ROUTE, SOCK_RAW, 0);
+  if (orig < 0) { perror("PF_ROUTE"); return 1; }
+  // Reuse a closed kqueue's number. Fork must not close the replacement.
+  int fd = kqueue();
+  if (fd < 0 || close(fd) || dup2(orig, fd) != fd) { close(orig); return 1; }
+  close(orig);
+  uint8_t query[92] = {92, 0, 5, 4};
+  if (write(fd, query, 1) != -1 || errno != EINVAL) { close(fd); return 1; }
+  pid_t child = fork();
+  if (child < 0) { close(fd); return 1; }
+  if (!child) _exit(write(fd, query, sizeof query) == sizeof query ? 0 : 1);
+  int status = 0;
+  struct pollfd ready = {.fd = fd, .events = POLLIN};
+  int bad = waitpid(child, &status, 0) != child || status || poll(&ready, 1, 3000) != 1 ||
+            read(fd, query, sizeof query) != sizeof query || !(query[8] & 0x40) ||
+            memcmp(query + 16, &child, sizeof child);
+  close(fd);
+  printf("routing socket: %s\n", bad ? "failed" : "ok");
+  return bad;
+}
+
 static int datagram(struct sockaddr* addr);
 static int sockopts_and_close_reuse(void);
 static int listener(void);
@@ -24,7 +110,7 @@ int main(int argc, char** argv) {
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
-            listener();
+            listener() | interfaces() | routing_socket();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;

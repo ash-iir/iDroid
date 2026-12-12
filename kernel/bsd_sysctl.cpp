@@ -2,16 +2,12 @@
 
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstring>
 #include <ctime>
-#include <vector>
 
 #include "commpage.h"
 #include "darwin.h"
@@ -24,13 +20,7 @@
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
-struct NetIfInfo {
-  bool up;
-  bool active;
-  uint32_t ipv4_addr;  // network byte order
-  uint32_t ipv4_mask;  // network byte order
-};
-NetIfInfo net_if_info();
+Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -232,6 +222,8 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
+constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
+constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 Dyn g_dyn[64];
@@ -318,218 +310,6 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
-// NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
-// enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
-Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
-  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  const NetIfInfo info = net_if_info();
-  static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-
-  std::vector<uint8_t> out;
-  out.reserve(512);
-  auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
-                       uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
-                       uint32_t ip_be, uint32_t mask_be, bool has_brd) {
-    if (idx_filter && idx_filter != index) return;
-    // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
-    const bool v2 = (op == 6);
-    const size_t hdr_len = v2 ? 160 : 112;
-    const size_t sdl_len = 24;
-    const size_t msg_len = hdr_len + sdl_len;
-    size_t base = out.size();
-    out.resize(base + msg_len, 0);
-    uint8_t* m = out.data() + base;
-    uint16_t msglen16 = static_cast<uint16_t>(msg_len);
-    memcpy(m + 0, &msglen16, 2);
-    m[2] = 5;                       // RTM_VERSION
-    m[3] = v2 ? 0x12 : 0x0e;        // RTM_IFINFO2 / RTM_IFINFO
-    int32_t addrs = 0x10;           // RTA_IFP
-    memcpy(m + 4, &addrs, 4);
-    memcpy(m + 8, &flags, 4);
-    memcpy(m + 12, &index, 2);
-    // if_data sits at offset 16 (RTM_IFINFO) or offset 32 (RTM_IFINFO2).
-    uint8_t* id = m + (v2 ? 32 : 16);
-    id[0] = iftype;                 // ifi_type
-    id[3] = mac_len;                // ifi_addrlen
-    id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
-    memcpy(id + 8, &mtu, 4);        // ifi_mtu
-    uint64_t baud64 = mac_len ? 866000000ull : 0ull;
-    if (v2) {
-      memcpy(id + 16, &baud64, 8);
-    } else {
-      uint32_t baud32 = static_cast<uint32_t>(baud64);
-      memcpy(id + 16, &baud32, 4);
-    }
-    // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
-    uint8_t* sdl = m + hdr_len;
-    size_t nlen = strlen(ifname);
-    sdl[0] = static_cast<uint8_t>(sdl_len);
-    sdl[1] = 18;  // AF_LINK
-    memcpy(sdl + 2, &index, 2);
-    sdl[4] = iftype;
-    sdl[5] = static_cast<uint8_t>(nlen);
-    sdl[6] = mac_len;
-    sdl[7] = 0;
-    memcpy(sdl + 8, ifname, nlen);
-    if (mac && mac_len) memcpy(sdl + 8 + nlen, mac, mac_len);
-
-    if (has_ipv4 && (af == 0 || af == 2)) {  // AF_UNSPEC or AF_INET
-      // RTM_NEWADDR: 20B ifa_msghdr + netmask (16B) + ifa (16B) + brd/dst (16B).
-      const size_t amsg_len = 20 + 48;
-      size_t abase = out.size();
-      out.resize(abase + amsg_len, 0);
-      uint8_t* a = out.data() + abase;
-      uint16_t alen16 = static_cast<uint16_t>(amsg_len);
-      memcpy(a + 0, &alen16, 2);
-      a[2] = 5;     // RTM_VERSION
-      a[3] = 0x0c;  // RTM_NEWADDR
-      int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
-      memcpy(a + 4, &aaddrs, 4);
-      int32_t aflags = 0;
-      memcpy(a + 8, &aflags, 4);
-      memcpy(a + 12, &index, 2);
-      auto put_sin = [](uint8_t* dst, uint32_t ip) {
-        dst[0] = 16;  // sin_len
-        dst[1] = 2;   // AF_INET
-        memcpy(dst + 4, &ip, 4);
-      };
-      put_sin(a + 20, mask_be);
-      put_sin(a + 36, ip_be);
-      put_sin(a + 52, has_brd ? (ip_be | ~mask_be) : ip_be);
-    }
-  };
-
-  append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
-            htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, info.up ? 0x8863 : 0x8822, 1500, kEn0Mac, 6,
-            info.active && info.ipv4_addr != 0, info.ipv4_addr, info.ipv4_mask, true);
-
-  uint64_t len = out.size();
-  if (oldp) {
-    uint64_t cap = 0;
-    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
-    if (cap < len) {
-      if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-      return Sys::fail(d::ENOMEM_);
-    }
-    if (!copy_out(oldp, out.data(), len)) return Sys::fail(d::EFAULT_);
-  }
-  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-  return Sys::ok();
-}
-
-// NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
-// Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
-// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
-// configd see a default path.
-Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
-  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  const NetIfInfo info = net_if_info();
-  std::vector<uint8_t> out;
-  constexpr int32_t kRouteFlags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
-  const bool want_flags = (op != 2 && op != 10) || (kRouteFlags & flags_arg) != 0;
-  if (want_flags && info.active && info.ipv4_addr && (af == 0 || af == 2)) {
-    const bool v2 = (op == 7);
-    constexpr size_t kHdrLen = 92;
-    constexpr size_t kMsgLen = kHdrLen + 48;  // DST + GATEWAY + NETMASK (3 x sockaddr_in)
-    out.resize(kMsgLen, 0);
-    uint8_t* m = out.data();
-    uint16_t msglen16 = static_cast<uint16_t>(kMsgLen);
-    memcpy(m + 0, &msglen16, 2);
-    m[2] = 5;                             // RTM_VERSION
-    m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
-    uint16_t idx = 4;                     // en0
-    memcpy(m + 4, &idx, 2);
-    int32_t flags = kRouteFlags;
-    memcpy(m + 8, &flags, 4);
-    int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
-    memcpy(m + 12, &addrs, 4);
-    if (v2) {
-      int32_t refcnt = 1;
-      memcpy(m + 16, &refcnt, 4);
-    }
-    auto put_sin = [](uint8_t* dst, uint32_t ip) {
-      dst[0] = 16;  // sin_len
-      dst[1] = 2;   // AF_INET
-      memcpy(dst + 4, &ip, 4);
-    };
-    uint32_t gw = (info.ipv4_addr & info.ipv4_mask) | htonl(1);
-    put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
-    put_sin(m + kHdrLen + 16, gw);        // GATEWAY
-    put_sin(m + kHdrLen + 32, 0);         // NETMASK: 0.0.0.0
-  }
-  uint64_t len = out.size();
-  if (oldp) {
-    uint64_t cap = 0;
-    if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
-    if (cap < len) {
-      if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-      return Sys::fail(d::ENOMEM_);
-    }
-    if (len && !copy_out(oldp, out.data(), len)) return Sys::fail(d::EFAULT_);
-  }
-  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-  return Sys::ok();
-}
-
-// CTL_NET (4) / PF_LINK (18) / NETLINK_GENERIC (0): Darwin arm64 IFMIB
-// (XNU bsd/net/if_mib.h struct ifmibdata with #pragma pack(4) struct if_data64, 180 bytes).
-Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
-  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
-  auto write_blob = [&](const void* src, uint64_t len) -> Sys {
-    if (oldp) {
-      uint64_t cap = 0;
-      if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
-      if (cap < len) {
-        if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-        return Sys::fail(d::ENOMEM_);
-      }
-      if (!copy_out(oldp, src, len)) return Sys::fail(d::EFAULT_);
-    }
-    if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
-    return Sys::ok();
-  };
-  // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
-  if (n == 5 && name[3] == 1 && name[4] == 1) {
-    int32_t ifcount = 4;
-    return write_blob(&ifcount, sizeof ifcount);
-  }
-  const NetIfInfo info = net_if_info();
-  auto append_mib = [&](std::vector<uint8_t>& dst, int idx) {
-    // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
-    constexpr size_t kSize = 180;
-    size_t base = dst.size();
-    dst.resize(base + kSize, 0);
-    uint8_t* p = dst.data() + base;
-    const char* ifn = (idx == 1) ? "lo0" : "en0";
-    memcpy(p, ifn, strlen(ifn));
-    uint32_t flags = (idx == 1) ? 0x8049u : (info.up ? 0x8863u : 0x8822u);
-    memcpy(p + 20, &flags, 4);
-    uint8_t* d = p + 52;
-    d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
-    d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
-    d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
-    uint32_t mtu = (idx == 1) ? 16384u : 1500u;
-    memcpy(d + 8, &mtu, 4);
-    uint64_t baud = (idx == 1) ? 0ull : 866000000ull;
-    memcpy(d + 16, &baud, 8);
-  };
-  if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
-    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
-    std::vector<uint8_t> out;
-    append_mib(out, name[4]);
-    return write_blob(out.data(), out.size());
-  }
-  if (n == 5 && name[3] == 3 && name[4] == 1) {  // IFMIB_IFALLDATA, IFDATA_GENERAL
-    std::vector<uint8_t> out;
-    append_mib(out, 1);
-    append_mib(out, 4);
-    return write_blob(out.data(), out.size());
-  }
-  return Sys::fail(d::ENOENT_);
-}
-
 }  // namespace
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -542,6 +322,14 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     const char* nm = reinterpret_cast<const char*>(a[4]);
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
+    if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
+      uint64_t cap = 0, size = sizeof kIfCountOid;
+      if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+      if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+      if (!a[2]) return Sys::ok();
+      if (cap < size) return Sys::fail(d::ENOMEM_);
+      return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
       int oid = kResolve4Oid;
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
@@ -595,12 +383,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   const Entry* e = by_oid(name, n);
   if (!e) {
-    if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 3 || name[4] == 6))
-      return net_rt_iflist(name[3], name[4], name[5], a[2], a[3]);
-    if (n == 6 && name[0] == 4 && name[1] == 17 && (name[4] == 1 || name[4] == 2 || name[4] == 7 || name[4] == 10))
-      return net_rt_dump(name[3], name[4], name[5], a[2], a[3]);
-    if (n >= 5 && name[0] == 4 && name[1] == 18)
-      return net_if_mib(name, n, a[2], a[3]);
+    if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
+      return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
@@ -619,6 +403,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
+  if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
+    return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {

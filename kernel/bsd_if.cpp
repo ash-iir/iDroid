@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Interface and routing queries for configd and getifaddrs. Layouts and numbers are
+// Darwin arm64's, from XNU bsd/net/{if,if_var,if_mib,if_media,if_dl,route}.h and
+// bsd/sys/sockio.h. The single Ethernet interface has the index NECP reports.
+#include <arpa/inet.h>
+#include <cerrno>
+#include <ifaddrs.h>
+#include <linux/rtnetlink.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "darwin.h"
+#include "path.h"
+#include "proc.h"
+#include "trap.h"
+
+namespace idroid::trap {
+namespace {
+namespace d = idroid::darwin;
+
+struct NetIfInfo {
+  uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
+  bool has_mask = false;
+  int flags() const { return addr ? 0x8863 : 0x8822; }
+};
+
+// Without a panel (shell and local targets), ask Linux for this route. A direct
+// route, e.g. a cellular link, need not have a gateway. Never guess one from the IP.
+uint32_t gateway_to(uint32_t dest, uint32_t src) {
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd < 0) return 0;
+  struct Request {
+    nlmsghdr hdr;
+    rtmsg rt;
+    struct { rtattr attr; uint32_t addr; } dst, from;
+  } req{};
+  req.hdr.nlmsg_len = sizeof req;
+  req.hdr.nlmsg_type = RTM_GETROUTE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST;
+  req.rt.rtm_family = AF_INET;
+  req.rt.rtm_src_len = req.rt.rtm_dst_len = 32;
+  req.dst = {{sizeof req.dst, RTA_DST}, dest};
+  req.from = {{sizeof req.from, RTA_SRC}, src};
+  sockaddr_nl kernel{};
+  kernel.nl_family = AF_NETLINK;
+  timeval timeout{0, 50000};
+  alignas(nlmsghdr) uint8_t buf[4096];
+  ssize_t n = -1;
+  if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
+      sendto(fd, &req, sizeof req, 0, reinterpret_cast<sockaddr*>(&kernel), sizeof kernel) == sizeof req)
+    n = recv(fd, buf, sizeof buf, 0);
+  close(fd);
+  auto* h = reinterpret_cast<nlmsghdr*>(buf);
+  if (n < static_cast<ssize_t>(NLMSG_LENGTH(sizeof(rtmsg))) || h->nlmsg_type != RTM_NEWROUTE ||
+      h->nlmsg_len > n || h->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg))) return 0;
+  int len = static_cast<int>(RTM_PAYLOAD(h));
+  for (auto* a = RTM_RTA(NLMSG_DATA(h)); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+    if (a->rta_type == RTA_GATEWAY && RTA_PAYLOAD(a) == 4) {
+      uint32_t gw;
+      memcpy(&gw, RTA_DATA(a), sizeof gw);
+      return gw;
+    }
+  }
+  return 0;
+}
+
+NetIfInfo net_if_info() {
+  NetIfInfo info;
+  // The same route as Network.framework's NECP path. No packet leaves the socket.
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return info;
+  sockaddr_in dest{}, src{};
+  dest.sin_family = AF_INET;
+  dest.sin_port = htons(80);
+  dest.sin_addr.s_addr = htonl(0xc0000201);
+  socklen_t len = sizeof src;
+  if (!connect(fd, reinterpret_cast<sockaddr*>(&dest), sizeof dest) &&
+      !getsockname(fd, reinterpret_cast<sockaddr*>(&src), &len)) info.addr = src.sin_addr.s_addr;
+  close(fd);
+  if (!info.addr) return info;
+
+  // The Android app receives LinkProperties for its default network. Match the
+  // source, even during handover, before taking its prefix or next hop.
+  char file[path::kMax + 32];
+  snprintf(file, sizeof file, "%s/../network-v4", path::root());
+  if (FILE* f = fopen(file, "rb")) {
+    uint32_t entry[3];  // address, subnet mask and gateway, all in network order
+    while (fread(entry, sizeof entry, 1, f) == 1) {
+      if (entry[0] != info.addr) continue;
+      info.mask = entry[1];
+      info.has_mask = true;
+      info.gateway = entry[2];
+      break;
+    }
+    fclose(f);
+    return info;
+  }
+  ifaddrs* list = nullptr;
+  if (!getifaddrs(&list)) {
+    for (auto* i = list; i; i = i->ifa_next) {
+      if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask ||
+          reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr != info.addr) continue;
+      info.mask = reinterpret_cast<sockaddr_in*>(i->ifa_netmask)->sin_addr.s_addr;
+      info.has_mask = true;
+      break;
+    }
+    freeifaddrs(list);
+  }
+  info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr);
+  return info;
+}
+
+Sys read_blob(const void* data, uint64_t len, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0;
+  if (oldp && !copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+  if (oldp && cap < len) return Sys::fail(d::ENOMEM_);
+  if (oldp && len && !copy_out(oldp, data, len)) return Sys::fail(d::EFAULT_);
+  return Sys::ok();
+}
+
+void put_sin(uint8_t* dst, uint32_t ip) {
+  memset(dst, 0, 16);
+  dst[0] = 16;
+  dst[1] = 2;  // Darwin AF_INET
+  memcpy(dst + 4, &ip, 4);
+}
+
+// NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
+// enumeration for getifaddrs(), if_nameindex(), mDNSResponder, and configd.
+Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  const NetIfInfo info = net_if_info();
+  static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+
+  std::vector<uint8_t> out;
+  out.reserve(512);
+  auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
+                       uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
+                       uint32_t ip_be, uint32_t mask_be, bool has_brd, bool has_mask) {
+    if (idx_filter && idx_filter != index) return;
+    // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
+    const bool v2 = (op == 6);
+    const size_t hdr_len = v2 ? 160 : 112;
+    const size_t sdl_len = 24;
+    const size_t msg_len = hdr_len + sdl_len;
+    size_t base = out.size();
+    out.resize(base + msg_len, 0);
+    uint8_t* m = out.data() + base;
+    uint16_t msglen16 = static_cast<uint16_t>(msg_len);
+    memcpy(m + 0, &msglen16, 2);
+    m[2] = 5;                       // RTM_VERSION
+    m[3] = v2 ? 0x12 : 0x0e;        // RTM_IFINFO2 / RTM_IFINFO
+    int32_t addrs = 0x10;           // RTA_IFP
+    memcpy(m + 4, &addrs, 4);
+    memcpy(m + 8, &flags, 4);
+    memcpy(m + 12, &index, 2);
+    // if_data sits at offset 16 (RTM_IFINFO) or offset 32 (RTM_IFINFO2).
+    uint8_t* id = m + (v2 ? 32 : 16);
+    id[0] = iftype;                 // ifi_type
+    id[3] = mac_len;                // ifi_addrlen
+    id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
+    memcpy(id + 8, &mtu, 4);        // ifi_mtu
+    // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
+    uint8_t* sdl = m + hdr_len;
+    size_t nlen = strlen(ifname);
+    sdl[0] = static_cast<uint8_t>(sdl_len);
+    sdl[1] = 18;  // AF_LINK
+    memcpy(sdl + 2, &index, 2);
+    sdl[4] = iftype;
+    sdl[5] = static_cast<uint8_t>(nlen);
+    sdl[6] = mac_len;
+    sdl[7] = 0;
+    memcpy(sdl + 8, ifname, nlen);
+    if (mac && mac_len) memcpy(sdl + 8 + nlen, mac, mac_len);
+
+    if (has_ipv4 && (af == 0 || af == 2)) {  // AF_UNSPEC or AF_INET
+      // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
+      const size_t amsg_len = 20 + 16 + (has_mask ? 16 : 0) + (has_brd ? 16 : 0);
+      size_t abase = out.size();
+      out.resize(abase + amsg_len, 0);
+      uint8_t* a = out.data() + abase;
+      uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+      memcpy(a + 0, &alen16, 2);
+      a[2] = 5;     // RTM_VERSION
+      a[3] = 0x0c;  // RTM_NEWADDR
+      int32_t aaddrs = (has_mask ? 0x04 : 0) | 0x20 | (has_brd ? 0x80 : 0);  // RTA_NETMASK | RTA_IFA | RTA_BRD
+      memcpy(a + 4, &aaddrs, 4);
+      int32_t aflags = 0;
+      memcpy(a + 8, &aflags, 4);
+      memcpy(a + 12, &index, 2);
+      uint8_t* sa = a + 20;
+      if (has_mask) { put_sin(sa, mask_be); sa += 16; }
+      put_sin(sa, ip_be);
+      if (has_brd) put_sin(sa + 16, ip_be | ~mask_be);
+    }
+  };
+
+  append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
+            htonl(0x7f000001u), htonl(0xff000000u), false, true);
+  append_if(4, "en0", 0x06 /* IFT_ETHER */, info.flags(), 1500, kEn0Mac, 6,
+            info.addr != 0, info.addr, info.mask, info.has_mask && info.mask != UINT32_MAX, info.has_mask);
+
+  return read_blob(out.data(), out.size(), oldp, oldlenp);
+}
+
+// NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
+// Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
+// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
+// configd see a default path.
+Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  const NetIfInfo info = net_if_info();
+  std::vector<uint8_t> out;
+  constexpr int32_t kRouteFlags = 0x1 | 0x2 | 0x40 | 0x800;  // RTF_UP | RTF_GATEWAY | RTF_DONE | RTF_STATIC
+  const bool want_flags = (op != 2 && op != 10) || (kRouteFlags & flags_arg) != 0;
+  if (want_flags && info.addr && info.gateway && (af == 0 || af == 2)) {
+    const bool v2 = (op == 7);
+    constexpr size_t kHdrLen = 92;
+    constexpr size_t kMsgLen = kHdrLen + 48;  // DST + GATEWAY + NETMASK (3 x sockaddr_in)
+    out.resize(kMsgLen, 0);
+    uint8_t* m = out.data();
+    uint16_t msglen16 = static_cast<uint16_t>(kMsgLen);
+    memcpy(m + 0, &msglen16, 2);
+    m[2] = 5;                             // RTM_VERSION
+    m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
+    uint16_t idx = 4;                     // en0
+    memcpy(m + 4, &idx, 2);
+    int32_t flags = kRouteFlags;
+    memcpy(m + 8, &flags, 4);
+    int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
+    memcpy(m + 12, &addrs, 4);
+    if (v2) {
+      int32_t refcnt = 1;
+      memcpy(m + 16, &refcnt, 4);
+    }
+    put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
+    put_sin(m + kHdrLen + 16, info.gateway);        // GATEWAY
+    put_sin(m + kHdrLen + 32, 0);         // NETMASK: 0.0.0.0
+  }
+  return read_blob(out.data(), out.size(), oldp, oldlenp);
+}
+
+// CTL_NET (4) / PF_LINK (18) / NETLINK_GENERIC (0): Darwin arm64 IFMIB
+// (XNU bsd/net/if_mib.h struct ifmibdata with #pragma pack(4) struct if_data64, 180 bytes).
+Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  if (n < 5 || name[2] != 0) return Sys::fail(d::ENOENT_);
+  // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
+  if (n == 5 && name[3] == 1 && name[4] == 1) {
+    int32_t ifcount = 4;
+    return read_blob(&ifcount, sizeof ifcount, oldp, oldlenp);
+  }
+  const NetIfInfo info = net_if_info();
+  auto append_mib = [&](std::vector<uint8_t>& dst, int idx) {
+    // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
+    constexpr size_t kSize = 180;
+    size_t base = dst.size();
+    dst.resize(base + kSize, 0);
+    uint8_t* p = dst.data() + base;
+    const char* ifn = (idx == 1) ? "lo0" : "en0";
+    memcpy(p, ifn, strlen(ifn));
+    uint32_t flags = (idx == 1) ? 0x8049u : static_cast<uint32_t>(info.flags());
+    memcpy(p + 20, &flags, 4);
+    uint8_t* d = p + 52;
+    d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
+    d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
+    d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
+    uint32_t mtu = (idx == 1) ? 16384u : 1500u;
+    memcpy(d + 8, &mtu, 4);
+  };
+  if (n == 6 && name[3] == 2 && name[5] == 1) {  // IFMIB_IFDATA, idx, IFDATA_GENERAL
+    if (name[4] != 1 && name[4] != 4) return Sys::fail(d::ENOENT_);
+    std::vector<uint8_t> out;
+    append_mib(out, name[4]);
+    return read_blob(out.data(), out.size(), oldp, oldlenp);
+  }
+  if (n == 6 && name[3] == 3 && name[4] == 0 && name[5] == 1) {  // IFMIB_IFALLDATA, 0, IFDATA_GENERAL
+    std::vector<uint8_t> out;
+    append_mib(out, 1);
+    append_mib(out, 4);
+    return read_blob(out.data(), out.size(), oldp, oldlenp);
+  }
+  return Sys::fail(d::ENOENT_);
+}
+
+}  // namespace
+
+Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
+  if (n == 6 && name[1] == 17 && name[2] == 0) {  // PF_ROUTE
+    int af = name[3], op = name[4], arg = name[5];
+    if (op == 3 || op == 6) return net_rt_iflist(af, op, arg, oldp, oldlenp);
+    if (op == 1 || op == 2 || op == 7 || op == 10) return net_rt_dump(af, op, arg, oldp, oldlenp);
+  }
+  if (n >= 5 && name[1] == 18) return net_if_mib(name, n, oldp, oldlenp);
+  return Sys::fail(d::ENOENT_);
+}
+
+// configd listens for its own route acknowledgements. As the actual route belongs
+// to Android, requests don't change it. Return an error if no reply could be queued.
+Sys net_route_write(int fd, uint64_t buf, size_t len) {
+  if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
+  std::vector<uint8_t> packet(len);
+  if (!copy_in(packet.data(), buf, len)) return Sys::fail(d::EFAULT_);
+  uint16_t size;
+  memcpy(&size, packet.data(), 2);
+  if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
+  packet[8] |= 0x40;  // RTF_DONE
+  int32_t pid = proc::self_pid();
+  memcpy(packet.data() + 16, &pid, 4);
+  memset(packet.data() + 24, 0, 4);
+  ssize_t n = send(fd, packet.data(), len, MSG_DONTWAIT | MSG_NOSIGNAL);
+  return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(n);
+}
+
+// SIOCGIFCONF on Darwin arm64 uses 4-byte packing, including the user pointer.
+Sys interface_list(uint64_t arg) {
+  struct __attribute__((packed)) IfConf { int32_t size; uint64_t buf; } conf;
+  static_assert(sizeof conf == 12);
+  if (!copy_in(&conf, arg, sizeof conf)) return Sys::fail(d::EFAULT_);
+  if (conf.size < 0) return Sys::fail(d::EINVAL_);
+  NetIfInfo en = net_if_info();
+  uint8_t entries[2][32] = {};
+  memcpy(entries[0], "lo0", 3);
+  put_sin(entries[0] + 16, htonl(0x7f000001));
+  memcpy(entries[1], "en0", 3);
+  put_sin(entries[1] + 16, en.addr);
+  int32_t len = en.addr ? 64 : 32;
+  if (conf.buf) {
+    len = std::min(len, conf.size / 32 * 32);
+    if (len && !copy_out(conf.buf, entries, len)) return Sys::fail(d::EFAULT_);
+  }
+  return copy_out(arg, &len, sizeof len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
+  if ((cmd & 0xff00u) != ('i' << 8)) return false;
+  int type;
+  socklen_t size = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) {
+    *out = Sys::fail(d::err(errno));
+    return true;
+  }
+  if (cmd == 0xc00c6924u) {
+    *out = interface_list(arg);
+    return true;
+  }
+  // A single ifreq (or the same name prefix in the larger requests).
+  char name[17] = {};
+  if (!copy_in(name, arg, 16)) { *out = Sys::fail(d::EFAULT_); return true; }
+  bool lo = !strcmp(name, "lo0");
+  if (!lo && strcmp(name, "en0")) { *out = Sys::fail(d::ENXIO_); return true; }
+  auto answer = [&](const auto& v) {
+    *out = copy_out(arg + 16, &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    return true;
+  };
+  int32_t mtu = lo ? 16384 : 1500;
+  switch (cmd) {
+    case 0xc0206911u:  // SIOCGIFFLAGS
+      return answer(static_cast<int16_t>(lo ? 0x8049 : net_if_info().flags()));
+    case 0xc0206921u:  // SIOCGIFADDR
+    case 0xc0206923u:  // SIOCGIFBRDADDR
+    case 0xc0206925u: {  // SIOCGIFNETMASK
+      NetIfInfo info = lo ? NetIfInfo{htonl(0x7f000001), htonl(0xff000000), 0, true} : net_if_info();
+      if (!info.addr || (!info.has_mask && cmd != 0xc0206921u) || (lo && cmd == 0xc0206923u)) {
+        *out = Sys::fail(d::EADDRNOTAVAIL_);
+        return true;
+      }
+      uint8_t sa[16];
+      put_sin(sa, cmd == 0xc0206925u ? info.mask : cmd == 0xc0206923u ? info.addr | ~info.mask : info.addr);
+      return answer(sa);
+    }
+    case 0xc0206933u: return answer(mtu);  // SIOCGIFMTU
+    case 0xc0206944u: {  // SIOCGIFDEVMTU
+      int32_t devmtu[] = {mtu, 68, mtu};
+      return answer(devmtu);
+    }
+    case 0xc020695bu:  // SIOCGIFCAP
+    case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
+    case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
+    case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
+    case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
+    case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (ANY)
+      uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, 0};
+      return answer(kind);
+    }
+    // The functional classification is the one Network.framework already gets
+    // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
+    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02c6938u:  // SIOCGIFMEDIA
+    case 0xc02c6948u: {  // SIOCGIFXMEDIA
+      if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
+      int32_t count;
+      uint64_t list;
+      if (!copy_in(&count, arg + 32, 4) || !copy_in(&list, arg + 36, 8)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      constexpr int32_t media = 0x20;  // IFM_ETHER | IFM_AUTO
+      if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      bool up = net_if_info().addr != 0;
+      int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
+      return answer(result);
+    }
+    default: return false;
+  }
+}
+}  // namespace idroid::trap
